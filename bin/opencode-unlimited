@@ -13,8 +13,7 @@ const configDir = process.env.XDG_CONFIG_HOME
 
 function resolveDataDir() {
   if (process.env.XDG_DATA_HOME) {
-    const p = path.join(process.env.XDG_DATA_HOME, "opencode");
-    if (fs.existsSync(p)) return p;
+    return path.join(process.env.XDG_DATA_HOME, "opencode");
   }
   const localShare = path.join(userHome, ".local", "share", "opencode");
   if (fs.existsSync(localShare)) return localShare;
@@ -34,19 +33,37 @@ const pluginEntry = "./plugins/unlimited-shield";
 const pluginMarker = path.join(configDir, "unlimited-shield.state.json");
 const pidFile = path.join(configDir, "unlimited-bridge.pid");
 const logFile = path.join(configDir, "unlimited-bridge.log");
+const watchPidFile = path.join(configDir, "unlimited-watch.pid");
+const watchLogFile = path.join(configDir, "unlimited-watch.log");
+const rotateGateFile = path.join(configDir, "unlimited-rotate.json");
 const ipCacheFile = path.join(configDir, "unlimited-ip.json");
+const launchAgentLabel = "com.opencode.unlimited-watch";
+const launchAgentPlist = path.join(userHome, "Library", "LaunchAgents", "com.opencode.unlimited-watch.plist");
 const gateway = "https://opencode.ai/inference/openai/v1/chat/completions";
 const traceUrl = "https://cloudflare.com/cdn-cgi/trace";
+const fallbackIpUrl = "https://api.ipify.org";
 const defaultModel = "deepseek-v4.1-flash-free";
 const defaultBridgePort = 8899;
+const defaultIpCommand = "swpm";
+const toolVersion = "1.1.0-swpm";
 
-const scriptDir = __dirname;
+let scriptFile = __filename;
+try {
+  scriptFile = fs.realpathSync(__filename);
+} catch {}
+const scriptDir = path.dirname(scriptFile);
 let rootDir = path.dirname(scriptDir);
 if (!fs.existsSync(path.join(rootDir, "lib", "proxy-bridge.js"))) {
   rootDir = scriptDir;
 }
 const bridgeJs = path.join(rootDir, "lib", "proxy-bridge.js");
 const bundledPlugin = path.join(rootDir, "plugins", "unlimited-shield.js");
+
+const dbTools = require(path.join(rootDir, "lib", "db-tools.js"));
+const egressLib = require(path.join(rootDir, "lib", "egress.js"));
+const identityLib = require(path.join(rootDir, "lib", "identity.js"));
+const logWatch = require(path.join(rootDir, "lib", "log-watch.js"));
+const ocInfo = require(path.join(rootDir, "lib", "oc-info.js"));
 
 function writeStep(text) {
   console.log(text);
@@ -66,6 +83,98 @@ function writeBad(text) {
 
 function writeInfo(text) {
   console.log(`      \x1b[90m${text}\x1b[0m`);
+}
+
+function sleepSync(ms) {
+  const waitMs = Math.max(0, Number(ms) || 0);
+  if (!waitMs) return;
+  try {
+    const sab = new SharedArrayBuffer(4);
+    Atomics.wait(new Int32Array(sab), 0, 0, waitMs);
+  } catch {
+    const end = Date.now() + waitMs;
+    while (Date.now() < end) {}
+  }
+}
+
+function sleepAsync(ms) {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
+}
+
+function getExecEnv() {
+  const current = String(process.env.PATH || "")
+    .split(path.delimiter)
+    .filter(Boolean);
+  const extras = process.platform === "win32"
+    ? []
+    : [
+        path.join(userHome, ".local", "bin"),
+        path.join(userHome, ".opencode", "bin"),
+        path.join(userHome, "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin"
+      ];
+  const merged = [];
+  const seen = new Set();
+  for (const dir of [...current, ...extras]) {
+    if (!dir || seen.has(dir)) continue;
+    seen.add(dir);
+    merged.push(dir);
+  }
+  return {
+    ...process.env,
+    HOME: process.env.HOME || userHome,
+    PATH: merged.join(path.delimiter)
+  };
+}
+
+function firstCommandToken(cmd) {
+  const text = String(cmd || "").trim();
+  if (!text) return "";
+  if (text.startsWith("\"") || text.startsWith("'")) {
+    const quote = text[0];
+    const end = text.indexOf(quote, 1);
+    return end > 1 ? text.slice(1, end) : text.slice(1);
+  }
+  return text.split(/\s+/)[0] || "";
+}
+
+function resolveCommandBin(cmd) {
+  const token = firstCommandToken(cmd);
+  if (!token) return "";
+  if (token.includes("/") || token.includes("\\")) {
+    try {
+      if (fs.existsSync(token) && fs.statSync(token).isFile()) return token;
+    } catch {}
+    return "";
+  }
+  const envPath = String(getExecEnv().PATH || "");
+  const exts = process.platform === "win32" ? ["", ".exe", ".cmd", ".bat"] : [""];
+  for (const dir of envPath.split(path.delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = path.join(dir, token + ext);
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+      } catch {}
+    }
+  }
+  return "";
+}
+
+function resolveStableNode() {
+  if (process.platform !== "win32") {
+    for (const candidate of ["/opt/homebrew/bin/node", "/usr/local/bin/node"]) {
+      try {
+        if (fs.existsSync(candidate)) return candidate;
+      } catch {}
+    }
+  }
+  return process.execPath;
 }
 
 function newHex(bytes) {
@@ -106,9 +215,16 @@ function getConfig() {
     orgId: "",
     proxy: "",
     bridgePort: defaultBridgePort,
-    ipMode: "manual",
+    ipMode: "command",
+    ipCommand: defaultIpCommand,
     rotateDb: false,
+    autoMode: false,
+    autoStart: false,
+    autoTries: 4,
+    autoMinutes: 8,
+    reidOnAuto: false,
     lastIp: "",
+    lastCountry: "",
     lastBucket: "",
     updatedAt: ""
   };
@@ -128,11 +244,42 @@ function saveConfig(cfg) {
   writeTextFile(stateFile, JSON.stringify(cfg, null, 2) + "\n");
 }
 
+function hasFlag(rest, ...names) {
+  const lower = new Set(names.map((n) => String(n).toLowerCase()));
+  return rest.some((item) => lower.has(String(item || "").toLowerCase()));
+}
+
+function getFlagValue(rest, names, defaultVal = "") {
+  const lower = new Set(names.map((n) => String(n).toLowerCase()));
+  for (let i = 0; i < rest.length; i += 1) {
+    const raw = String(rest[i] || "");
+    const eq = raw.indexOf("=");
+    if (eq > 0 && lower.has(raw.slice(0, eq).toLowerCase())) {
+      return raw.slice(eq + 1);
+    }
+    if (lower.has(raw.toLowerCase()) && i + 1 < rest.length) {
+      return String(rest[i + 1] || "");
+    }
+  }
+  return defaultVal;
+}
+
+function getFlagInt(rest, names, defaultVal) {
+  const parsed = Number.parseInt(getFlagValue(rest, names, ""), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultVal;
+}
+
 function resolveOpenCode() {
+  for (const name of ["OPENCODE_BIN", "OPENCODE_BINARY", "OPENCODE_PATH"]) {
+    const val = process.env[name];
+    if (val && fs.existsSync(val)) return val;
+  }
+
   try {
     const whichCmd = process.platform === "win32" ? "where opencode" : "which opencode";
     const out = childProcess.execSync(whichCmd, {
       encoding: "utf8",
+      env: getExecEnv(),
       stdio: ["ignore", "pipe", "ignore"]
     }).trim().split(/\r?\n/)[0];
     if (out && fs.existsSync(out)) return out;
@@ -140,8 +287,8 @@ function resolveOpenCode() {
 
   const candidates = [
     path.join(userHome, ".opencode", "bin", "opencode"),
-    "/usr/local/bin/opencode",
     "/opt/homebrew/bin/opencode",
+    "/usr/local/bin/opencode",
     path.join(userHome, ".bun", "bin", "opencode"),
     path.join(userHome, ".local", "bin", "opencode"),
     path.join(userHome, "bin", "opencode")
@@ -169,6 +316,7 @@ function getCurl() {
     const cmd = process.platform === "win32" ? "where curl.exe" : "which curl";
     const out = childProcess.execSync(cmd, {
       encoding: "utf8",
+      env: getExecEnv(),
       stdio: ["ignore", "pipe", "ignore"]
     }).trim().split(/\r?\n/)[0];
     if (out && fs.existsSync(out)) return out;
@@ -180,44 +328,94 @@ function invokeCurl(args) {
   const curl = getCurl();
   if (!curl) return null;
   try {
-    const res = childProcess.spawnSync(curl, args, { encoding: "utf8", timeout: 25000 });
+    const res = childProcess.spawnSync(curl, args, {
+      encoding: "utf8",
+      env: getExecEnv(),
+      timeout: 25000
+    });
     return res.stdout || "";
   } catch {
     return "";
   }
 }
 
-function getEgressIp(proxyUrl, force = false) {
+function getEgressTrace(proxyUrl, force = false) {
   const cache = getJson(ipCacheFile);
   if (!force && cache && cache.ip && cache.ip !== "unavailable") {
     const now = Math.floor(Date.now() / 1000);
     const age = now - (cache.at || 0);
     if (age >= 0 && age < 60 && String(cache.via || "") === String(proxyUrl || "")) {
-      return cache.ip;
+      return {
+        ip: cache.ip,
+        country: String(cache.country || ""),
+        warp: String(cache.warp || ""),
+        ms: Number(cache.ms || 0)
+      };
     }
   }
 
   let ip = "unavailable";
+  let country = "";
+  let warp = "";
+  const t0 = Date.now();
   const curl = getCurl();
   if (curl) {
     const args = ["-s", "--max-time", "8"];
-    if (proxyUrl) args.push("--proxy", proxyUrl);
+    if (proxyUrl) {
+      args.push("--proxy", proxyUrl);
+    } else {
+      args.push("--noproxy", "*");
+    }
     args.push(traceUrl);
     const out = invokeCurl(args);
     if (out) {
-      const match = out.match(/^ip=(.+)$/m);
-      if (match) ip = match[1].trim();
+      const ipMatch = out.match(/^ip=(.+)$/m);
+      const locMatch = out.match(/^loc=(.+)$/m);
+      const warpMatch = out.match(/^warp=(.+)$/m);
+      if (ipMatch) ip = ipMatch[1].trim();
+      if (locMatch) country = locMatch[1].trim().toUpperCase();
+      if (warpMatch) warp = warpMatch[1].trim();
+    }
+    if (ip === "unavailable") {
+      const fbArgs = ["-4s", "--max-time", "6"];
+      if (proxyUrl) {
+        fbArgs.push("--proxy", proxyUrl);
+      } else {
+        fbArgs.push("--noproxy", "*");
+      }
+      fbArgs.push(fallbackIpUrl);
+      const fbOut = (invokeCurl(fbArgs) || "").trim();
+      if (/^[0-9a-f.:]{3,64}$/i.test(fbOut)) {
+        ip = fbOut;
+      }
     }
   }
+  const ms = Math.max(0, Date.now() - t0);
 
   if (ip !== "unavailable") {
     writeTextFile(ipCacheFile, JSON.stringify({
       ip,
+      country,
+      warp,
+      ms,
       at: Math.floor(Date.now() / 1000),
       via: proxyUrl || ""
     }, null, 2) + "\n");
   }
-  return ip;
+  return { ip, country, warp, ms };
+}
+
+function getEgressIp(proxyUrl, force = false) {
+  return getEgressTrace(proxyUrl, force).ip;
+}
+
+function recordEgress(ip, status, country = "") {
+  if (!ip || ip === "unavailable") return null;
+  try {
+    return egressLib.record({ ip, status: Number(status || 0), country });
+  } catch {
+    return null;
+  }
 }
 
 function getOrgId(cfg) {
@@ -226,6 +424,7 @@ function getOrgId(cfg) {
     const oc = resolveOpenCode();
     const raw = childProcess.execSync(`"${oc}" api get /api/provider`, {
       encoding: "utf8",
+      env: getExecEnv(),
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 10000
     });
@@ -293,13 +492,16 @@ function invokeQuotaProbe(cfg) {
       curlArgs.push("--data-binary", `@${tmp}`);
       if (cfg.proxy) {
         curlArgs.unshift("--proxy", cfg.proxy);
+      } else {
+        curlArgs.unshift("--noproxy", "*");
       }
       const raw = invokeCurl(curlArgs);
       if (raw) {
-        const idx = raw.lastIndexOf("\n");
+        const cleanRaw = raw.replace(/[\r\n]+$/, "");
+        const idx = cleanRaw.lastIndexOf("\n");
         if (idx > 0) {
-          const body = raw.slice(0, idx).trim();
-          const code = parseInt(raw.slice(idx + 1).trim(), 10) || 0;
+          const body = cleanRaw.slice(0, idx).trim();
+          const code = parseInt(cleanRaw.slice(idx + 1).trim(), 10) || 0;
           return newProbeResult(code, body);
         }
       }
@@ -322,6 +524,63 @@ function getBucketLabel(state) {
     default:
       return "ERROR - probe failed";
   }
+}
+
+function testLimitOutput(text) {
+  if (!text) return false;
+  return /FreeUsageLimit|Free usage limit|used today's free messages|free messages|free tier|QuotaExceeded/i.test(String(text));
+}
+
+function invokeAppProbe(cfg) {
+  const oc = resolveOpenCode();
+  let model = cfg.model || defaultModel;
+  if (!model.includes("/")) {
+    model = `opencode/${model}`;
+  }
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "unlimited-probe-"));
+  let out = "";
+  let status = 1;
+  let errMsg = "";
+  try {
+    const res = childProcess.spawnSync(
+      oc,
+      ["run", "--archived", "--format", "json", "-m", model, "reply with exactly: ok"],
+      {
+        cwd: workDir,
+        encoding: "utf8",
+        env: getExecEnv(),
+        timeout: 40000
+      }
+    );
+    out = `${res.stdout || ""}\n${res.stderr || ""}`;
+    status = res.status ?? (res.error ? 1 : 0);
+    if (res.error) errMsg = res.error.message;
+  } catch (e) {
+    errMsg = e.message;
+  } finally {
+    try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
+  }
+
+  const sesMatch = out.match(/ses_[A-Za-z0-9]+/);
+  const session = sesMatch ? sesMatch[0] : "";
+  if (session) {
+    try {
+      childProcess.spawnSync(oc, ["session", "delete", session], {
+        encoding: "utf8",
+        env: getExecEnv(),
+        timeout: 10000,
+        stdio: "ignore"
+      });
+    } catch {}
+  }
+
+  if (testLimitOutput(out)) {
+    return { ok: false, blocked: true, broken: false, reason: "app refused on free limit", raw: out, model, session };
+  }
+  if (status === 0 && /\bok\b/i.test(out)) {
+    return { ok: true, blocked: false, broken: false, reason: "app answered", raw: out, model, session };
+  }
+  return { ok: false, blocked: false, broken: true, reason: errMsg || "app did not answer", raw: out, model, session };
 }
 
 function newIdentity(quiet = false) {
@@ -397,6 +656,7 @@ function updateProjectIds(targetDirectory) {
   try {
     const { DatabaseSync } = require("node:sqlite");
     const db = new DatabaseSync(dbPath);
+    db.exec("pragma busy_timeout = 8000");
     const want = targetDirectory ? convertToDbPath(targetDirectory) : "";
     let targetIds = [];
     if (want) {
@@ -476,35 +736,48 @@ function updateProjectIds(targetDirectory) {
   }
 }
 
-function removeStuckErrors() {
+function removeStuckErrors(scope = "") {
   const dbPath = getDatabasePath();
-  if (!dbPath || !testNodeSqlite()) return;
+  if (!dbPath || !testNodeSqlite()) return "";
   try {
     const { DatabaseSync } = require("node:sqlite");
     const db = new DatabaseSync(dbPath);
-    let removed = 0;
-    const patterns = ["%FreeUsageLimitError%", "%provider.free-limit%", "%Free usage limit reached%"];
-    const tables = db.prepare("select name from sqlite_master where type='table'").all();
-    for (const table of tables) {
-      const columns = db.prepare("pragma table_info(" + table.name + ")").all().map((c) => c.name);
-      const text = columns.filter((c) => c !== "id" && c !== "session_id");
-      if (!text.length) continue;
-      const where = patterns.map((p) => text.map((c) => `\`${c}\` like ?`).join(" or ")).join(" or ");
-      const params = [];
-      for (let i = 0; i < patterns.length; i++) {
-        for (let j = 0; j < text.length; j++) params.push(patterns[i]);
-      }
-      try {
-        const info = db.prepare("delete from " + table.name + " where " + where).run(...params);
-        removed += Number(info.changes || 0);
-      } catch {}
-    }
     try {
-      db.prepare("update session_v2 set idle_outcome = 'succeeded' where idle_outcome = 'failed'").run();
-    } catch {}
-    db.close();
-    writeInfo(`stuck limit rows removed: ${removed}`);
-  } catch {}
+      db.exec("pragma busy_timeout = 8000");
+      const msg = dbTools.clear(db, scope || "");
+      writeInfo(msg);
+      return msg;
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    writeWarn("clear failed: " + err.message);
+    return "";
+  }
+}
+
+function verifyDatabase(fix = false) {
+  const dbPath = getDatabasePath();
+  if (!dbPath) {
+    writeWarn(`opencode.db not found at ${dataDir}`);
+    return [];
+  }
+  if (!testNodeSqlite()) {
+    writeWarn("node 22.5+ required for database verification");
+    return [];
+  }
+  try {
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec("pragma busy_timeout = 8000");
+      return dbTools.verify(db, Boolean(fix));
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    return ["error: " + err.message];
+  }
 }
 
 function installSlashCommand() {
@@ -518,11 +791,15 @@ function installSlashCommand() {
     "opencode-unlimited": { args: "status", desc: "OpenCode free-tier helper - project id, egress ip, bucket" },
     "opencode-unlimited:test": { args: "test", desc: "check the free bucket on this IP (free)" },
     "opencode-unlimited:reset": { args: "reset", desc: "rotate a project (path optional), clear stuck limit errors" },
-    "opencode-unlimited:id": { args: "id", desc: "rotate a project id, pass a folder to pick which" }
+    "opencode-unlimited:id": { args: "id", desc: "rotate a project id, pass a folder to pick which" },
+    "opencode-unlimited:usage": { args: "usage", desc: "meter state for today and egress check" },
+    "opencode-unlimited:block": { args: "block", desc: "egress blocks seen today and which are spent" },
+    "opencode-unlimited:clear": { args: "clear", desc: "clear stored free-limit errors without deleting messages" },
+    "opencode-unlimited:hunt": { args: "hunt", desc: "rotate IP via swpm until an open route is found" }
   };
-  const argNames = ["opencode-unlimited:reset", "opencode-unlimited:id"];
+  const argNames = ["opencode-unlimited:reset", "opencode-unlimited:id", "opencode-unlimited:clear"];
 
-  let cfg = readGlobalConfig();
+  const cfg = readGlobalConfig();
   if (!cfg) {
     writeWarn("could not parse global config, slash commands skipped");
     return;
@@ -657,24 +934,80 @@ function setPluginEnabled(enabled) {
   registerPluginEntry(false);
 }
 
+function getServiceEnv() {
+  const oc = resolveOpenCode();
+  try {
+    const raw = childProcess.execSync(`"${oc}" service get`, {
+      encoding: "utf8",
+      env: getExecEnv(),
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5000
+    });
+    const json = JSON.parse(raw);
+    return json && typeof json.env === "object" && json.env ? json.env : {};
+  } catch {
+    return {};
+  }
+}
+
 function setServiceEnv(name, value) {
   const oc = resolveOpenCode();
   try {
     if (!value) {
-      childProcess.execSync(`"${oc}" service unset env ${name}`, { stdio: "ignore" });
+      childProcess.execSync(`"${oc}" service unset env ${name}`, {
+        env: getExecEnv(),
+        stdio: "ignore",
+        timeout: 8000
+      });
     } else {
-      childProcess.execSync(`"${oc}" service set env ${name} "${value}"`, { stdio: "ignore" });
+      childProcess.execSync(`"${oc}" service set env ${name} "${value}"`, {
+        env: getExecEnv(),
+        stdio: "ignore",
+        timeout: 8000
+      });
     }
   } catch {}
+}
+
+function clearProxyState(cfg, forceClear = false) {
+  stopBridge();
+  const proxyKeys = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"];
+  let needsClear = forceClear || Boolean(cfg.proxy);
+  const currentEnv = getServiceEnv();
+  if (!needsClear) {
+    for (const k of proxyKeys) {
+      if (currentEnv[k]) {
+        needsClear = true;
+        break;
+      }
+    }
+  }
+  if (needsClear) {
+    for (const k of proxyKeys) {
+      if (forceClear || currentEnv[k] !== undefined) {
+        setServiceEnv(k, "");
+      }
+    }
+    for (const k of ["NO_PROXY", "no_proxy"]) {
+      if (currentEnv[k] !== undefined) {
+        setServiceEnv(k, "");
+      }
+    }
+  }
+  cfg.proxy = "";
 }
 
 function restartService() {
   const oc = resolveOpenCode();
   writeInfo("restarting background service");
   try {
-    childProcess.execSync(`"${oc}" service restart`, { stdio: "ignore" });
+    childProcess.execSync(`"${oc}" service restart`, {
+      env: getExecEnv(),
+      stdio: "ignore",
+      timeout: 15000
+    });
   } catch {
-    writeWarn("service restart failed");
+    writeWarn("service restart skipped or failed");
   }
 }
 
@@ -717,12 +1050,10 @@ function startBridge(cfg) {
       }
     );
     child.unref();
+    try { fs.closeSync(outFd); } catch {}
     writeTextFile(pidFile, String(child.pid));
 
-    const start = Date.now();
-    while (Date.now() - start < 800) {
-      // spin briefly
-    }
+    sleepSync(800);
     if (isProcessRunning(child.pid)) {
       writeOk(`bridge up on 127.0.0.1:${cfg.bridgePort} -> ${cfg.proxy}`);
       return true;
@@ -789,6 +1120,7 @@ function getWarpCli() {
     const cmd = process.platform === "win32" ? "where warp-cli.exe" : "which warp-cli";
     const out = childProcess.execSync(cmd, {
       encoding: "utf8",
+      env: getExecEnv(),
       stdio: ["ignore", "pipe", "ignore"]
     }).trim().split(/\r?\n/)[0];
     if (out && fs.existsSync(out)) return out;
@@ -807,6 +1139,439 @@ function getWarpCli() {
   return "";
 }
 
+function runIpCommand(cfg) {
+  const cmd = String(cfg.ipCommand || "").trim();
+  const traceBefore = getEgressTrace("", true);
+  if (!cmd) {
+    writeBad("no ip command configured; run: opencode-unlimited ip-cmd set swpm");
+    return { ok: false, changed: false, traceBefore, traceAfter: traceBefore };
+  }
+
+  writeInfo(`running ip command: ${cmd}`);
+  const execOpts = {
+    encoding: "utf8",
+    env: getExecEnv(),
+    timeout: 90000
+  };
+  let res;
+  try {
+    res = process.platform === "win32"
+      ? childProcess.spawnSync(cmd, { ...execOpts, shell: true })
+      : childProcess.spawnSync("/bin/sh", ["-c", cmd], execOpts);
+  } catch (err) {
+    writeWarn(`ip command failed (${err.message})`);
+    return { ok: false, changed: false, traceBefore, traceAfter: getEgressTrace("", true) };
+  }
+
+  const combined = `${res.stdout || ""}\n${res.stderr || ""}`;
+  for (const line of combined.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed) writeInfo(trimmed);
+  }
+
+  if (res.error || res.status !== 0) {
+    const reason = res.error ? res.error.message : `exit code ${res.status}`;
+    writeWarn(`ip command failed (${reason})`);
+    return { ok: false, changed: false, traceBefore, traceAfter: getEgressTrace("", true) };
+  }
+
+  sleepSync(1000);
+  let traceAfter = getEgressTrace("", true);
+  if (!traceAfter.ip || traceAfter.ip === "unavailable") {
+    sleepSync(2000);
+    traceAfter = getEgressTrace("", true);
+  }
+
+  const hasBefore = Boolean(traceBefore.ip && traceBefore.ip !== "unavailable");
+  const hasAfter = Boolean(traceAfter.ip && traceAfter.ip !== "unavailable");
+  const same = hasBefore && hasAfter && egressLib.sameBlock(traceAfter.ip, traceBefore.ip);
+  const changed = hasAfter && (!hasBefore || (!same && traceAfter.ip !== traceBefore.ip));
+
+  cfg.lastIp = traceAfter.ip;
+  cfg.lastCountry = traceAfter.country || "";
+  saveConfig(cfg);
+
+  return { ok: true, changed, traceBefore, traceAfter };
+}
+
+function rotateEgress(cfg, options = {}) {
+  const avoidIp = options.avoidIp || "";
+  const dry = Boolean(options.dry);
+  const noRestart = Boolean(options.noRestart);
+  const mode = cfg.ipMode || (cfg.ipCommand ? "command" : (cfg.proxy ? "proxy" : "manual"));
+
+  if (mode === "command") {
+    if (!cfg.ipCommand) {
+      writeWarn("ipMode is command, but ipCommand is empty");
+      return null;
+    }
+    if (dry) {
+      writeInfo(`would run ip command: ${cfg.ipCommand}`);
+      return null;
+    }
+    if (cfg.proxy) {
+      clearProxyState(cfg, true);
+      saveConfig(cfg);
+    } else {
+      clearProxyState(cfg, false);
+    }
+    const run = runIpCommand(cfg);
+    if (!run.ok) return null;
+    const traceAfter = run.traceAfter;
+    if (!traceAfter.ip || traceAfter.ip === "unavailable") {
+      writeWarn("egress ip unavailable after ip command");
+      return null;
+    }
+    if (avoidIp && avoidIp !== "unavailable" && egressLib.sameBlock(traceAfter.ip, avoidIp)) {
+      writeWarn(`same egress block after ip command: ${traceAfter.ip}`);
+      return null;
+    }
+    if (!noRestart) {
+      restartService();
+      sleepSync(1000);
+    }
+    return traceAfter;
+  }
+
+  if (mode === "warp") {
+    const warp = getWarpCli();
+    if (!warp) {
+      writeWarn("warp-cli not found");
+      return null;
+    }
+    if (dry) {
+      writeInfo("would reconnect Cloudflare WARP");
+      return null;
+    }
+    try {
+      childProcess.execSync(`"${warp}" disconnect`, { env: getExecEnv(), stdio: "ignore", timeout: 15000 });
+    } catch {}
+    sleepSync(2000);
+    try {
+      childProcess.execSync(`"${warp}" connect`, { env: getExecEnv(), stdio: "ignore", timeout: 15000 });
+    } catch {}
+    sleepSync(4000);
+    const traceAfter = getEgressTrace(cfg.proxy, true);
+    if (!traceAfter.ip || traceAfter.ip === "unavailable") {
+      writeWarn("warp egress unavailable");
+      return null;
+    }
+    if (avoidIp && avoidIp !== "unavailable" && egressLib.sameBlock(traceAfter.ip, avoidIp)) {
+      writeWarn(`same egress block after warp reconnect: ${traceAfter.ip}`);
+      return null;
+    }
+    if (!noRestart) {
+      restartService();
+      sleepSync(1000);
+    }
+    return traceAfter;
+  }
+
+  if (mode === "proxy" && cfg.proxy) {
+    if (dry) {
+      writeInfo(`would apply proxy: ${cfg.proxy}`);
+      return null;
+    }
+    if (!applyProxy(cfg)) return null;
+    if (!noRestart) {
+      restartService();
+      sleepSync(1000);
+    }
+    return getEgressTrace(cfg.proxy, true);
+  }
+
+  writeInfo("manual mode, no ip command or proxy configured");
+  writeInfo("configure swpm: opencode-unlimited ip-cmd set swpm");
+  return null;
+}
+
+function testRotateGate() {
+  const now = Math.floor(Date.now() / 1000);
+  const state = getJson(rotateGateFile);
+  const keep = [];
+  if (state && Array.isArray(state.stamps)) {
+    for (const stamp of state.stamps) {
+      const s = Number(stamp || 0);
+      if (s > 0 && (now - s) < 1800) keep.push(s);
+    }
+  }
+  if (keep.length >= 5) return false;
+  keep.push(now);
+  writeTextFile(rotateGateFile, JSON.stringify({ stamps: keep }, null, 2) + "\n");
+  return true;
+}
+
+function invokeHunt(cfg, options = {}) {
+  const tries = Math.max(1, Number(options.tries || cfg.autoTries || 4));
+  const minutes = Math.max(1, Number(options.minutes || cfg.autoMinutes || 8));
+  const noProbe = Boolean(options.noProbe);
+  const noRestart = Boolean(options.noRestart);
+  const started = Date.now();
+  let avoid = getEgressIp(cfg.proxy, true);
+  if (avoid === "unavailable") avoid = "";
+  let sameCount = 0;
+  let burnedCount = 0;
+
+  for (let attempt = 1; attempt <= tries; attempt += 1) {
+    if ((Date.now() - started) > minutes * 60000) {
+      writeWarn("hunt: time is up");
+      return null;
+    }
+    writeInfo(`[${attempt}/${tries}] rotating egress`);
+    const trace = rotateEgress(cfg, { avoidIp: avoid, noRestart });
+    if (!trace || !trace.ip || trace.ip === "unavailable") {
+      writeWarn("  route did not switch");
+      if (attempt < tries) sleepSync(2000);
+      continue;
+    }
+    if (avoid && egressLib.sameBlock(trace.ip, avoid)) {
+      sameCount += 1;
+      writeWarn(`  same block as before (${sameCount}/3)`);
+      if (sameCount >= 3) {
+        writeBad("  rotation keeps returning the same block");
+        return null;
+      }
+      if (attempt < tries) sleepSync(2000);
+      continue;
+    }
+    sameCount = 0;
+    avoid = trace.ip;
+
+    try {
+      const check = egressLib.check({ ip: trace.ip });
+      if (check && check.spent) {
+        writeWarn(`  block already spent today: ${trace.ip}`);
+        continue;
+      }
+    } catch {}
+
+    newIdentity(true);
+    try { identityLib.rotate(); } catch {}
+    removeStuckErrors();
+
+    if (noProbe) {
+      recordEgress(trace.ip, 0, trace.country);
+      return trace;
+    }
+
+    const app = invokeAppProbe(cfg);
+    if (app.ok) {
+      recordEgress(trace.ip, 200, trace.country);
+      writeOk(`  route accepted: ${trace.ip}${trace.country ? " " + trace.country : ""}`);
+      return trace;
+    }
+    if (app.blocked) {
+      burnedCount += 1;
+      recordEgress(trace.ip, 429, trace.country);
+      writeWarn(`  block already spent (${burnedCount} burned)`);
+      if (burnedCount >= 4) {
+        writeBad("  too many burned blocks, stopping");
+        return null;
+      }
+      continue;
+    }
+    writeWarn(`  probe unconfirmed: ${app.reason}`);
+    recordEgress(trace.ip, 0, trace.country);
+    return trace;
+  }
+
+  writeBad("hunt: no usable route found");
+  return null;
+}
+
+function getUserUid() {
+  if (typeof process.getuid === "function") return process.getuid();
+  try {
+    return parseInt(childProcess.execSync("id -u", { encoding: "utf8" }).trim(), 10);
+  } catch {
+    return 0;
+  }
+}
+
+function xmlEscape(text) {
+  return String(text || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function getWatcherPid() {
+  const raw = readTextFile(watchPidFile);
+  if (raw && /^\d+$/.test(raw.trim())) {
+    return parseInt(raw.trim(), 10);
+  }
+  return 0;
+}
+
+function getLaunchAgentPid() {
+  if (process.platform !== "darwin") return 0;
+  const uid = getUserUid();
+  try {
+    const res = childProcess.spawnSync("launchctl", ["print", `gui/${uid}/${launchAgentLabel}`], {
+      encoding: "utf8",
+      env: getExecEnv(),
+      timeout: 5000
+    });
+    if (res.status !== 0) return 0;
+    const match = (res.stdout || "").match(/\bpid\s*=\s*(\d+)/);
+    return match ? parseInt(match[1], 10) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function getWatcherState() {
+  const launchdPid = getLaunchAgentPid();
+  const hasPlist = process.platform === "darwin" && fs.existsSync(launchAgentPlist);
+  if (launchdPid > 0 && isProcessRunning(launchdPid)) {
+    return { running: true, pid: launchdPid, autostart: hasPlist ? "installed" : "off", via: "launchd" };
+  }
+  const daemonPid = getWatcherPid();
+  if (daemonPid > 0 && isProcessRunning(daemonPid)) {
+    return { running: true, pid: daemonPid, autostart: hasPlist ? "installed" : "off", via: "daemon" };
+  }
+  return { running: false, pid: 0, autostart: hasPlist ? "installed" : "off", via: "stopped" };
+}
+
+function stopWatcherDaemon() {
+  const pid = getWatcherPid();
+  if (pid > 0 && isProcessRunning(pid)) {
+    try {
+      process.kill(pid, "SIGTERM");
+      writeOk("watcher stopped");
+    } catch {}
+  }
+  try { fs.unlinkSync(watchPidFile); } catch {}
+}
+
+function startWatcherDaemon(noProbe = false) {
+  const existing = getWatcherPid();
+  if (existing > 0 && isProcessRunning(existing)) {
+    writeInfo(`watcher already running (pid ${existing})`);
+    return true;
+  }
+  const args = [scriptFile, "watch", "--follow", "--auto"];
+  if (noProbe) args.push("--no-probe");
+  try {
+    if (!fs.existsSync(path.dirname(watchLogFile))) {
+      fs.mkdirSync(path.dirname(watchLogFile), { recursive: true });
+    }
+    const outFd = fs.openSync(watchLogFile, "a");
+    const child = childProcess.spawn(resolveStableNode(), args, {
+      detached: true,
+      env: getExecEnv(),
+      stdio: ["ignore", outFd, outFd]
+    });
+    child.unref();
+    try { fs.closeSync(outFd); } catch {}
+    sleepSync(900);
+    if (isProcessRunning(child.pid)) {
+      writeTextFile(watchPidFile, String(child.pid));
+      writeOk(`watcher running (pid ${child.pid}), log ${watchLogFile}`);
+      return true;
+    }
+  } catch (e) {
+    writeWarn(`watcher failed to start: ${e.message}`);
+    return false;
+  }
+  writeWarn(`watcher exited at once, see ${watchLogFile}`);
+  return false;
+}
+
+function installLaunchAgent(noProbe = false) {
+  if (process.platform !== "darwin") return false;
+  stopWatcherDaemon();
+  const uid = getUserUid();
+  const env = getExecEnv();
+  const progArgs = [resolveStableNode(), scriptFile, "watch", "--follow", "--auto"];
+  if (noProbe) progArgs.push("--no-probe");
+
+  const envEntries = [
+    ["HOME", userHome],
+    ["PATH", env.PATH]
+  ];
+  if (process.env.XDG_CONFIG_HOME) envEntries.push(["XDG_CONFIG_HOME", process.env.XDG_CONFIG_HOME]);
+  if (process.env.XDG_DATA_HOME) envEntries.push(["XDG_DATA_HOME", process.env.XDG_DATA_HOME]);
+
+  const plist = [
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+    "<plist version=\"1.0\">",
+    "<dict>",
+    "  <key>Label</key>",
+    `  <string>${xmlEscape(launchAgentLabel)}</string>`,
+    "  <key>ProgramArguments</key>",
+    "  <array>",
+    ...progArgs.map((a) => `    <string>${xmlEscape(a)}</string>`),
+    "  </array>",
+    "  <key>EnvironmentVariables</key>",
+    "  <dict>",
+    ...envEntries.flatMap(([k, v]) => [`    <key>${xmlEscape(k)}</key>`, `    <string>${xmlEscape(v)}</string>`]),
+    "  </dict>",
+    "  <key>RunAtLoad</key>",
+    "  <true/>",
+    "  <key>KeepAlive</key>",
+    "  <true/>",
+    "  <key>ThrottleInterval</key>",
+    "  <integer>10</integer>",
+    "  <key>LimitLoadToSessionType</key>",
+    "  <string>Aqua</string>",
+    "  <key>StandardOutPath</key>",
+    `  <string>${xmlEscape(watchLogFile)}</string>`,
+    "  <key>StandardErrorPath</key>",
+    `  <string>${xmlEscape(watchLogFile)}</string>`,
+    "</dict>",
+    "</plist>",
+    ""
+  ].join("\n");
+
+  if (!fs.existsSync(path.dirname(watchLogFile))) {
+    fs.mkdirSync(path.dirname(watchLogFile), { recursive: true });
+  }
+  writeTextFile(launchAgentPlist, plist);
+
+  childProcess.spawnSync("launchctl", ["bootout", `gui/${uid}/${launchAgentLabel}`], {
+    encoding: "utf8",
+    env,
+    timeout: 8000
+  });
+
+  const boot = childProcess.spawnSync("launchctl", ["bootstrap", `gui/${uid}`, launchAgentPlist], {
+    encoding: "utf8",
+    env,
+    timeout: 10000
+  });
+
+  if (boot.error || boot.status !== 0) {
+    const detail = boot.error ? boot.error.message : (boot.stderr || boot.stdout || `exit ${boot.status}`).trim();
+    writeWarn(`launchctl bootstrap failed: ${detail}`);
+    return false;
+  }
+
+  sleepSync(600);
+  const pid = getLaunchAgentPid();
+  writeOk(`autostart installed: ${launchAgentLabel}${pid ? ` (pid ${pid})` : ""}`);
+  return true;
+}
+
+function uninstallLaunchAgent() {
+  if (process.platform !== "darwin") return;
+  const uid = getUserUid();
+  if (fs.existsSync(launchAgentPlist) || getLaunchAgentPid() > 0) {
+    childProcess.spawnSync("launchctl", ["bootout", `gui/${uid}/${launchAgentLabel}`], {
+      encoding: "utf8",
+      env: getExecEnv(),
+      timeout: 8000
+    });
+    try {
+      fs.unlinkSync(launchAgentPlist);
+      writeOk("autostart launchagent removed");
+    } catch {}
+  }
+}
+
 function cmdInstall() {
   writeStep("==> installing opencode-unlimited");
   installPlugin();
@@ -823,13 +1588,23 @@ function cmdInstall() {
   if (!getIdentity()) {
     newIdentity();
   }
+  try {
+    const idState = identityLib.show();
+    if (!idState || !idState.exists) identityLib.rotate();
+  } catch {}
   writeStep("");
   writeOk("done. try: opencode-unlimited status");
 }
 
 function getPathArg(rest) {
-  for (const item of rest) {
+  const valueFlags = new Set(["-tries", "--tries", "-n", "-minutes", "--minutes", "-m"]);
+  for (let i = 0; i < rest.length; i += 1) {
+    const item = rest[i];
     if (!item) continue;
+    if (valueFlags.has(item.toLowerCase())) {
+      i += 1;
+      continue;
+    }
     if (item === "-Db" || item === "--db") continue;
     if (item.startsWith("-")) continue;
     return item;
@@ -847,6 +1622,10 @@ function cmdId(rest) {
   const target = getPathArg(rest);
   const before = getIdentity();
   const identity = newIdentity();
+  try {
+    const dev = identityLib.rotate();
+    if (dev && dev.deviceId) writeOk("device id   " + dev.deviceId);
+  } catch {}
   if (target) {
     writeInfo(`target: ${target}`);
     updateProjectIds(target);
@@ -860,91 +1639,433 @@ function cmdId(rest) {
   }
   saveConfig(cfg);
   writeOk("identity rotated");
+  return identity;
+}
+
+function cmdIdentity(rest) {
+  const action = hasFlag(rest, "rotate", "--rotate")
+    ? "rotate"
+    : hasFlag(rest, "restore", "--restore")
+      ? "restore"
+      : "show";
+  if (action === "restore") {
+    const data = identityLib.restore();
+    writeOk("virtual device identity removed");
+    if (data && data.stateFile) writeInfo(`state   : ${data.stateFile}`);
+    return;
+  }
+  const data = action === "rotate" ? identityLib.rotate() : identityLib.show();
+  writeStep("==> device identity");
+  if (!data.exists && action === "show") {
+    writeWarn("no virtual identity minted yet");
+    writeInfo("opencode-unlimited identity rotate");
+    return;
+  }
+  writeInfo(`device id  : ${data.deviceId}`);
+  writeInfo(`fingerprint: ${data.fingerprint}`);
+  writeInfo(`generation : ${data.generation}`);
+  writeInfo(`state      : ${data.stateFile}`);
+  if (action === "rotate") {
+    newIdentity(true);
+    writeOk("new device identity minted");
+  }
+}
+
+function cmdClear(rest) {
+  writeStep("==> clearing stored limit errors");
+  const target = getPathArg(rest);
+  if (target) {
+    WriteScope(target);
+    removeStuckErrors(target);
+  } else {
+    writeInfo("scope: every session");
+    removeStuckErrors("");
+  }
+  writeInfo("messages and sessions are kept intact");
+}
+
+function WriteScope(target) {
+  writeInfo(`scope: ${target}`);
+}
+
+function cmdVerify(rest) {
+  writeStep("==> checking session integrity");
+  const fix = hasFlag(rest, "-fix", "--fix");
+  const lines = verifyDatabase(fix);
+  let found = false;
+  for (const line of lines) {
+    const text = String(line || "").trim();
+    if (!text) continue;
+    if (/^no problems/i.test(text)) writeOk(text);
+    else if (/fixed [1-9]/.test(text)) writeOk(text);
+    else if (/^error:/i.test(text)) {
+      writeBad(text);
+      found = true;
+    } else {
+      writeWarn(text);
+      found = true;
+    }
+  }
+  if (!fix && found) {
+    writeInfo("run with --fix to repair the listed items");
+  }
+}
+
+function cmdBlock(rest) {
+  if (hasFlag(rest, "clear", "--clear")) {
+    egressLib.clear();
+    writeOk("egress ledger cleared for today");
+    return;
+  }
+  if (hasFlag(rest, "check", "--check")) {
+    const cfg = getConfig();
+    const ip = getEgressIp(cfg.proxy, true);
+    if (!ip || ip === "unavailable") {
+      writeBad("could not read the egress ip");
+      return;
+    }
+    const data = egressLib.check({ ip });
+    writeStep(`==> ${ip}  block ${data.block || "?"}`);
+    if (data.spent) {
+      writeWarn("SPENT - refused today, dead until 00:00 UTC");
+      writeInfo("run: opencode-unlimited ip-cmd run");
+    } else {
+      writeOk("no refusal recorded today on this block");
+    }
+    return;
+  }
+  const data = egressLib.show();
+  writeStep(`==> egress blocks seen today (${data.total}, spent ${data.spent})`);
+  for (const row of data.blocks || []) {
+    const state = row.spent ? "SPENT" : "open ";
+    const where = row.country ? `  ${row.country.padEnd(2)}` : "    ";
+    writeInfo(`${String(row.block).padEnd(24)} ${state}${where}  open=${row.open} refused=${row.refused}  last=${row.lastStatus}`);
+  }
+  const mins = Math.floor((data.secondsToReset || 0) / 60);
+  writeStep("");
+  writeInfo(`reset at 00:00 UTC, in ${mins} minutes`);
+}
+
+function cmdUsage(rest) {
+  const cfg = getConfig();
+  const deep = hasFlag(rest, "-check", "--check", "-live", "--live");
+  writeStep("==> free tier check");
+  const trace = getEgressTrace(cfg.proxy, true);
+  const ip = trace.ip;
+  writeInfo(`egress ip : ${ip}`);
+  if (trace.country) writeInfo(`country   : ${trace.country}`);
+  if (trace.warp) writeInfo(`warp      : ${trace.warp}`);
+  cfg.lastIp = ip;
+  cfg.lastCountry = trace.country || "";
+  saveConfig(cfg);
+
+  let row = null;
+  let ledger = null;
+  try {
+    if (ip && ip !== "unavailable") {
+      const check = egressLib.check({ ip });
+      if (check && check.known) row = check;
+    }
+    ledger = egressLib.show();
+  } catch {}
+
+  if (row) {
+    writeInfo(`block     : ${row.block}`);
+    if (row.spent) {
+      writeWarn(`SPENT - a refusal was recorded today (HTTP ${row.lastStatus})`);
+    } else {
+      writeOk("no refusal recorded today on this block");
+      if (row.open > 0) writeInfo(`${row.open} answered requests seen today`);
+    }
+  } else {
+    writeInfo(`block     : ${ip}`);
+    writeWarn("nothing recorded today on this block");
+  }
+
+  if (deep) {
+    writeStep("");
+    writeStep("app check (costs one message if open)");
+    const app = invokeAppProbe(cfg);
+    if (app.ok) {
+      recordEgress(ip, 200, trace.country);
+      writeOk("OPEN - the app answered on this connection");
+    } else if (app.blocked) {
+      recordEgress(ip, 429, trace.country);
+      writeBad("BLOCKED - the app itself was refused on this connection");
+    } else {
+      writeWarn(`unconfirmed - ${app.reason}`);
+    }
+    if (app.session) writeInfo(`probe session removed: ${app.session}`);
+  }
+
+  if (ledger) {
+    writeStep("");
+    writeInfo(`blocks today: ${ledger.total}   spent ${ledger.spent}`);
+    const mins = Math.floor((ledger.secondsToReset || 0) / 60);
+    writeInfo(`reset at 00:00 UTC, in ${mins} minutes`);
+  }
 }
 
 function cmdReset(rest) {
-  writeStep("==> full reset");
+  const dry = hasFlag(rest, "-Dry", "--dry");
+  const hunt = hasFlag(rest, "-Hunt", "--hunt");
+  const noProbe = hasFlag(rest, "-NoProbe", "--no-probe");
+  const keepIds = hasFlag(rest, "-KeepIds", "--keep-ids");
+  writeStep(dry ? "==> full reset (dry run, nothing written)" : "==> full reset");
   const cfg = getConfig();
   const target = getPathArg(rest);
   const ipBefore = getEgressIp(cfg.proxy, true);
   writeInfo(`egress ip before: ${ipBefore}`);
 
-  writeStep("[1/4] rotating project identity");
-  const identity = newIdentity();
-  if (target) {
-    writeInfo(`target: ${target}`);
-    updateProjectIds(target);
-  } else if (cfg.rotateDb || getDbFlag(rest)) {
-    updateProjectIds();
+  writeStep("[1/4] rotating identity and clearing errors");
+  let identity = getIdentity();
+  if (dry) {
+    writeInfo("would rotate local project and device identity");
+    if (target) writeInfo(`would rotate db project ids for: ${target}`);
+    else if (cfg.rotateDb || getDbFlag(rest)) writeInfo("would rotate db project ids");
   } else {
-    writeInfo("database rows untouched, sessions stay on the old id");
+    if (!keepIds) {
+      identity = newIdentity();
+      try {
+        const dev = identityLib.rotate();
+        if (dev && dev.deviceId) writeOk("device id   " + dev.deviceId);
+      } catch {}
+      if (target) {
+        writeInfo(`target: ${target}`);
+        updateProjectIds(target);
+      } else if (cfg.rotateDb || getDbFlag(rest)) {
+        updateProjectIds();
+      } else {
+        writeInfo("database rows untouched, sessions stay on the old id");
+      }
+    } else {
+      writeInfo("identity kept (--keep-ids)");
+    }
+    removeStuckErrors(target);
   }
-  removeStuckErrors();
 
-  writeStep("[2/4] proxy path");
-  if (cfg.proxy) {
-    applyProxy(cfg);
-    restartService();
+  writeStep("[2/4] egress rotation");
+  if (hunt) {
+    if (dry) {
+      writeInfo("would hunt for an unspent egress route");
+    } else {
+      invokeHunt(cfg, { tries: cfg.autoTries || 4, minutes: cfg.autoMinutes || 8, noProbe });
+    }
   } else {
-    writeInfo("manual mode, no proxy configured");
+    rotateEgress(cfg, { avoidIp: ipBefore, dry });
   }
 
   writeStep("[3/4] egress ip after");
-  const startWait = Date.now();
-  while (Date.now() - startWait < 1000) {}
-  const ipAfter = getEgressIp(cfg.proxy, true);
-  cfg.lastIp = ipAfter;
-  saveConfig(cfg);
-  if (ipAfter === ipBefore) {
-    writeWarn(`ip unchanged: ${ipAfter}`);
+  if (dry) {
+    writeInfo(`ip now: ${getEgressIp(cfg.proxy, true)}, nothing recorded`);
   } else {
-    writeOk(`new egress ip: ${ipAfter}`);
+    sleepSync(1000);
+    const traceAfter = getEgressTrace(cfg.proxy, true);
+    const ipAfter = traceAfter.ip;
+    cfg.lastIp = ipAfter;
+    cfg.lastCountry = traceAfter.country || "";
+    saveConfig(cfg);
+    recordEgress(ipAfter, 0, traceAfter.country);
+    if (!ipAfter || ipAfter === "unavailable") {
+      writeWarn("egress ip unavailable");
+    } else if (ipBefore && ipBefore !== "unavailable" && egressLib.sameBlock(ipAfter, ipBefore)) {
+      writeWarn(`ip unchanged: ${ipAfter}`);
+    } else {
+      writeOk(`new egress ip: ${ipAfter}${traceAfter.country ? " " + traceAfter.country : ""}`);
+    }
   }
 
-  writeStep("[4/4] direct api probe");
-  const probe = invokeQuotaProbe(cfg);
-  cfg.lastBucket = probe.state;
-  saveConfig(cfg);
-  if (probe.state === "fresh") {
-    writeOk(getBucketLabel(probe.state));
+  writeStep("[4/4] database & direct api probe");
+  if (dry) {
+    writeInfo("skipped in dry run");
   } else {
-    writeWarn(getBucketLabel(probe.state));
+    const vLines = verifyDatabase(true);
+    for (const l of vLines) writeInfo(l);
+    if (!noProbe) {
+      const probe = invokeQuotaProbe(cfg);
+      cfg.lastBucket = probe.state;
+      saveConfig(cfg);
+      if (probe.state === "fresh") {
+        writeOk(getBucketLabel(probe.state));
+      } else {
+        writeWarn(getBucketLabel(probe.state));
+      }
+    } else {
+      writeInfo("probe skipped (--no-probe)");
+    }
   }
-  writeInfo("a prompt that works is the real signal, or: opencode-unlimited test -live");
   writeStep("");
-  writeOk("reset complete");
-  writeInfo(`project id: ${identity.projectId}`);
+  writeOk(dry ? "dry run complete" : "reset complete");
+  if (identity && identity.projectId) writeInfo(`project id: ${identity.projectId}`);
+}
+
+function cmdHunt(rest) {
+  const cfg = getConfig();
+  const tries = getFlagInt(rest, ["-Tries", "--tries", "-n"], cfg.autoTries || 4);
+  const minutes = getFlagInt(rest, ["-Minutes", "--minutes", "-m"], cfg.autoMinutes || 8);
+  const noProbe = hasFlag(rest, "-NoProbe", "--no-probe");
+  const noRestart = hasFlag(rest, "-NoRestart", "--no-restart");
+
+  writeStep("==> route hunt");
+  writeInfo(`mode    : ${cfg.ipMode}${cfg.ipMode === "command" ? ` (${cfg.ipCommand})` : ""}`);
+  writeInfo(`tries   : ${tries}`);
+  writeInfo(`minutes : ${minutes}`);
+  if (noProbe) writeInfo("probe   : off");
+  if (noRestart) writeInfo("restart : off");
+  writeStep("");
+
+  const trace = invokeHunt(cfg, { tries, minutes, noProbe, noRestart });
+  writeStep("");
+  if (trace) {
+    writeOk(`live route: ${trace.ip}${trace.country ? " " + trace.country : ""}`);
+    writeInfo("send the prompt again, the meter is on the new block");
+  } else {
+    writeBad("no usable route found");
+    process.exitCode = 1;
+  }
+}
+
+async function cmdWatch(rest) {
+  const follow = hasFlag(rest, "-Follow", "--follow", "-f");
+  const auto = hasFlag(rest, "-Auto", "--auto");
+  const all = hasFlag(rest, "-All", "--all");
+  const noProbe = hasFlag(rest, "-NoProbe", "--no-probe");
+  const once = hasFlag(rest, "-Once", "--once");
+
+  writeStep("==> free limit watcher");
+  let ownsPidFile = false;
+
+  const cleanupPid = () => {
+    if (!ownsPidFile) return;
+    ownsPidFile = false;
+    try {
+      const raw = readTextFile(watchPidFile);
+      if (raw && parseInt(raw.trim(), 10) === process.pid) {
+        fs.unlinkSync(watchPidFile);
+      }
+    } catch {}
+  };
+
+  if (follow) {
+    const existingPid = getWatcherPid();
+    if (existingPid > 0 && existingPid !== process.pid && isProcessRunning(existingPid)) {
+      writeWarn(`watcher already running (pid ${existingPid})`);
+      return;
+    }
+    writeTextFile(watchPidFile, String(process.pid));
+    ownsPidFile = true;
+    process.on("exit", cleanupPid);
+    process.on("SIGINT", () => { cleanupPid(); process.exit(0); });
+    process.on("SIGTERM", () => { cleanupPid(); process.exit(0); });
+  }
+
+  let first = true;
+  try {
+    while (true) {
+      const scan = logWatch.scan({ reset: all && first });
+      if (!scan || !scan.file) {
+        if (first) writeBad("no opencode log found, start opencode once");
+        if (!follow) return;
+        first = false;
+        await sleepAsync(2000);
+        continue;
+      }
+
+      if (first) {
+        writeInfo(`log    : ${scan.file}`);
+        writeInfo(`offset : ${scan.from} -> ${scan.offset}`);
+        first = false;
+      }
+
+      const events = Array.isArray(scan.events) ? scan.events : [];
+      if (!events.length && !follow) {
+        writeOk("no free-limit line in the new part of the log");
+        writeInfo("pass --all to rescan the file, --follow to keep tailing");
+        return;
+      }
+
+      if (auto) {
+        const rotateEvents = events.filter((e) => e.kind === "rotate");
+        const askEvents = events.filter((e) => e.kind === "ask");
+        if (rotateEvents.length > 0) {
+          const ev = rotateEvents[0];
+          const when = ev.at || new Date().toISOString();
+          const label = ev.message || "limit";
+          const reason = ev.reason ? ` [${ev.reason}]` : "";
+          writeBad(`limit at ${when}  ${label}${reason}${rotateEvents.length > 1 ? ` (+${rotateEvents.length - 1} burst)` : ""}`);
+
+          if (!testRotateGate()) {
+            writeWarn("rotation gate: 5 moves per 30 minutes, holding");
+            logWatch.advanceToEnd(scan.file);
+          } else {
+            const cfg = getConfig();
+            const curTrace = getEgressTrace(cfg.proxy, true);
+            if (curTrace.ip && curTrace.ip !== "unavailable") {
+              recordEgress(curTrace.ip, 429, curTrace.country);
+            }
+            const trace = invokeHunt(cfg, {
+              tries: cfg.autoTries || 4,
+              minutes: cfg.autoMinutes || 8,
+              noProbe
+            });
+            logWatch.advanceToEnd(scan.file);
+            if (trace) {
+              writeOk(`route live: ${trace.ip}${trace.country ? " " + trace.country : ""}`);
+              writeInfo("ready to continue on the new IP");
+            } else {
+              writeWarn("no usable route yet, still watching");
+            }
+          }
+          if (once || !follow) return;
+        } else if (!follow && askEvents.length > 0) {
+          const ev = askEvents[askEvents.length - 1];
+          writeWarn(`rate limit at ${ev.at || ""}  ${ev.message || "error"}`);
+          writeInfo("throttle only, not the daily free limit");
+        }
+      } else {
+        const shown = events.length > 6 ? events.slice(events.length - 6) : events;
+        if (events.length > 6) {
+          writeInfo(`older events hidden: ${events.length - 6}`);
+        }
+        let rotateSeen = 0;
+        for (const ev of shown) {
+          const label = ev.message || "error";
+          const reason = ev.reason ? ` [${ev.reason}]` : "";
+          if (ev.kind === "rotate") {
+            rotateSeen += 1;
+            writeBad(`limit at ${ev.at || ""}  ${label}${reason}  run=${ev.run || ""}`);
+          } else {
+            writeWarn(`rate limit at ${ev.at || ""}  ${label}${reason}  run=${ev.run || ""}`);
+          }
+        }
+        if (rotateSeen > 0) {
+          writeInfo("next: opencode-unlimited hunt");
+          writeInfo("auto: opencode-unlimited watch --follow --auto");
+        }
+      }
+
+      if (!follow) return;
+      await sleepAsync(2000);
+    }
+  } finally {
+    cleanupPid();
+  }
 }
 
 function cmdTest(rest) {
   const cfg = getConfig();
-  if (rest.includes("-live") || rest.includes("--live")) {
-    const oc = resolveOpenCode();
-    let model = cfg.model || defaultModel;
-    if (!model.includes("/")) {
-      model = `opencode/${model}`;
-    }
+  if (hasFlag(rest, "-live", "--live")) {
     writeStep("==> live check through the app (uses one message)");
-    try {
-      const res = childProcess.spawnSync(oc, ["run", "-m", model, "reply with: ok"], {
-        encoding: "utf8",
-        timeout: 45000
-      });
-      const out = (res.stdout || "") + "\n" + (res.stderr || "");
-      if (/Free usage limit reached|used today's free messages/i.test(out)) {
-        writeBad("EMPTY - the app itself is blocked on this connection");
-        return;
-      }
-      if (res.status === 0 && /\bok\b/i.test(out)) {
-        writeOk("WORKING - the app answered, keep prompting");
-        return;
-      }
-      writeWarn("could not confirm, output:");
-      const lines = out.split("\n").filter((l) => l.trim()).slice(0, 4);
-      writeInfo(lines.join(" "));
-    } catch (e) {
-      writeWarn("failed to run live test: " + e.message);
+    const app = invokeAppProbe(cfg);
+    if (app.blocked) {
+      writeBad("EMPTY - the app itself is blocked on this connection");
+      return;
     }
+    if (app.ok) {
+      writeOk("WORKING - the app answered, keep prompting");
+      return;
+    }
+    writeWarn(`could not confirm: ${app.reason}`);
     return;
   }
 
@@ -988,42 +2109,165 @@ function cmdStatus() {
   }
   writeStep("");
   writeStep("network");
-  writeInfo(`egress ip  : ${getEgressIp(cfg.proxy)}`);
+  const trace = getEgressTrace(cfg.proxy);
+  writeInfo(`egress ip  : ${trace.ip}${trace.country ? " (" + trace.country + ")" : ""}`);
   writeInfo(`ipMode     : ${cfg.ipMode}`);
-  writeInfo(`upstream   : ${cfg.proxy ? cfg.proxy : "none (manual)"}`);
+  const resolvedBin = cfg.ipCommand ? resolveCommandBin(cfg.ipCommand) : "";
+  writeInfo(`ipCommand  : ${cfg.ipCommand ? cfg.ipCommand + (resolvedBin ? ` (${resolvedBin})` : " (not found on PATH)") : "none"}`);
+  writeInfo(`upstream   : ${cfg.proxy ? cfg.proxy : "none"}`);
   const bridgePid = getBridgePid();
   if (bridgePid > 0 && isProcessRunning(bridgePid)) {
     writeInfo(`bridge     : running (pid ${bridgePid}, port ${cfg.bridgePort})`);
   } else {
     writeInfo("bridge     : stopped");
   }
+  const watcher = getWatcherState();
+  writeInfo(`watcher    : ${watcher.running ? `running (pid ${watcher.pid}, via ${watcher.via})` : "stopped"}`);
+  writeInfo(`autostart  : ${watcher.autostart}`);
   const warp = getWarpCli();
   writeInfo(`warp-cli   : ${warp ? warp : "not installed (optional)"}`);
   writeStep("");
   writeStep("direct api");
   const probe = invokeQuotaProbe(cfg);
   cfg.lastBucket = probe.state;
-  const ip = getEgressIp(cfg.proxy);
-  cfg.lastIp = ip;
+  cfg.lastIp = trace.ip;
+  cfg.lastCountry = trace.country || "";
   saveConfig(cfg);
   if (probe.state === "fresh") {
     writeOk(getBucketLabel(probe.state));
   } else {
     writeWarn(getBucketLabel(probe.state));
   }
-  writeInfo("app quota   : not measured here, see: opencode-unlimited test -live");
+  writeInfo("app quota  : not measured here, see: opencode-unlimited test -live");
 }
 
-function cmdOn() {
+function cmdOn(rest) {
+  const keepId = hasFlag(rest, "-KeepId", "--keep-id");
+  const noProbe = hasFlag(rest, "-NoProbe", "--no-probe");
+  const noStart = hasFlag(rest, "-NoStart", "--no-start");
+  const keepRoute = hasFlag(rest, "-KeepRoute", "--keep-route");
+  const noAutoStart = hasFlag(rest, "-NoAutostart", "--no-autostart", "--no-auto-start");
+
+  writeStep("==> opencode-unlimited on");
+  const cfg = getConfig();
+
+  writeStep("[1/7] prerequisites");
+  writeOk(`node     : ${process.version}`);
+  writeInfo(`opencode : ${resolveOpenCode()}`);
+  const dbPath = getDatabasePath();
+  writeInfo(`database : ${dbPath || "not found"}`);
+
+  writeStep("[2/7] identity");
+  const existingId = getIdentity();
+  if (keepId && existingId) {
+    writeInfo(`kept project id: ${existingId.projectId}`);
+  } else {
+    const id = newIdentity();
+    writeInfo(`project id: ${id.projectId}`);
+  }
+  try {
+    const devState = identityLib.show();
+    if (!keepId || !devState || !devState.exists) {
+      const dev = identityLib.rotate();
+      if (dev && dev.deviceId) writeOk(`device id : ${dev.deviceId}`);
+    } else {
+      writeInfo(`kept device id : ${devState.deviceId}`);
+    }
+  } catch {}
+
+  writeStep("[3/7] model");
+  if (!cfg.model) cfg.model = defaultModel;
+  try {
+    const info = ocInfo.info();
+    if (info && info.freeModel && (!cfg.model || (Array.isArray(info.freeModels) && info.freeModels.length && !info.freeModels.includes(cfg.model)))) {
+      cfg.model = info.freeModel;
+    }
+  } catch {}
+  writeOk(`model : ${cfg.model}`);
+
+  writeStep("[4/7] ip switcher");
+  if (!cfg.ipMode || cfg.ipMode === "warp" || cfg.ipMode === "manual") {
+    if (!cfg.proxy) {
+      cfg.ipMode = "command";
+      cfg.ipCommand = cfg.ipCommand || defaultIpCommand;
+    }
+  }
+  if (cfg.ipMode === "command") {
+    cfg.ipCommand = cfg.ipCommand || defaultIpCommand;
+    clearProxyState(cfg, false);
+    const bin = resolveCommandBin(cfg.ipCommand);
+    writeOk(`ipMode: command (${cfg.ipCommand}${bin ? " -> " + bin : ""})`);
+  } else if (cfg.proxy) {
+    writeInfo(`upstream: ${cfg.proxy}`);
+  } else {
+    writeInfo(`ipMode: ${cfg.ipMode}`);
+  }
+  saveConfig(cfg);
+
+  writeStep("[5/7] egress route");
+  if (keepRoute) {
+    const trace = getEgressTrace(cfg.proxy, true);
+    cfg.lastIp = trace.ip;
+    cfg.lastCountry = trace.country || "";
+    saveConfig(cfg);
+    writeInfo(`kept route: ${trace.ip}${trace.country ? " " + trace.country : ""}`);
+  } else {
+    const trace = invokeHunt(cfg, { tries: cfg.autoTries || 4, minutes: cfg.autoMinutes || 8, noProbe });
+    if (trace) {
+      writeOk(`route live: ${trace.ip}${trace.country ? " " + trace.country : ""}`);
+    } else {
+      writeWarn("could not confirm rotated route, continuing setup");
+    }
+  }
+
+  writeStep("[6/7] sessions");
+  removeStuckErrors("");
+
+  writeStep("[7/7] plugin, commands, watcher");
   installPlugin();
   setPluginEnabled(true);
-  writeOk("identity plugin enabled and registered");
+  installSlashCommand();
+
+  if (noStart) {
+    cfg.autoMode = false;
+    saveConfig(cfg);
+    writeInfo("watcher skipped (--no-start)");
+  } else {
+    cfg.autoMode = true;
+    if (process.platform === "darwin" && !noAutoStart) {
+      const ok = installLaunchAgent(noProbe);
+      if (ok) {
+        cfg.autoStart = true;
+      } else {
+        cfg.autoStart = false;
+        startWatcherDaemon(noProbe);
+      }
+    } else {
+      cfg.autoStart = false;
+      startWatcherDaemon(noProbe);
+    }
+    saveConfig(cfg);
+  }
+
+  writeStep("");
+  const finalWatcher = getWatcherState();
+  writeOk(`ready. ipMode=${cfg.ipMode}${cfg.ipCommand ? " (" + cfg.ipCommand + ")" : ""}, watcher=${finalWatcher.running ? "running" : "stopped"}, autostart=${finalWatcher.autostart}`);
 }
 
 function cmdOff() {
+  writeStep("==> opencode-unlimited off");
+  const cfg = getConfig();
+  uninstallLaunchAgent();
+  stopWatcherDaemon();
+  clearProxyState(cfg, true);
   setPluginEnabled(false);
   try { fs.unlinkSync(pluginMarker); } catch {}
-  writeOk("identity plugin disabled and unlisted");
+  cfg.autoMode = false;
+  cfg.autoStart = false;
+  cfg.ipMode = cfg.ipCommand ? "command" : "manual";
+  saveConfig(cfg);
+  restartService();
+  writeOk("watcher stopped, plugin disabled, proxy cleared");
 }
 
 function cmdPlugin(rest) {
@@ -1067,21 +2311,78 @@ function cmdPlugin(rest) {
   }
 }
 
+function cmdIpCmd(rest) {
+  const cfg = getConfig();
+  const sub = (rest[0] || "status").toLowerCase();
+  switch (sub) {
+    case "set": {
+      const cmd = rest.slice(1).join(" ").trim();
+      if (!cmd) {
+        writeBad("usage: opencode-unlimited ip-cmd set <command>");
+        return;
+      }
+      clearProxyState(cfg, true);
+      cfg.ipMode = "command";
+      cfg.ipCommand = cmd;
+      saveConfig(cfg);
+      writeOk(`ip command set: ${cmd}`);
+      const bin = resolveCommandBin(cmd);
+      if (bin) {
+        writeInfo(`resolved : ${bin}`);
+      } else {
+        writeWarn(`command not found on PATH yet: ${cmd}`);
+      }
+      break;
+    }
+    case "off":
+      cfg.ipMode = "manual";
+      cfg.ipCommand = "";
+      saveConfig(cfg);
+      writeOk("ip command cleared, ipMode set to manual");
+      break;
+    case "run":
+    case "test": {
+      if (!cfg.ipCommand) {
+        writeBad("no ip command configured; run: opencode-unlimited ip-cmd set swpm");
+        return;
+      }
+      clearProxyState(cfg, false);
+      saveConfig(cfg);
+      const run = runIpCommand(cfg);
+      if (run.ok) {
+        writeOk(`IP: ${run.traceBefore.ip} -> ${run.traceAfter.ip}`);
+      } else {
+        writeBad(`ip command failed (IP: ${run.traceAfter.ip})`);
+        process.exitCode = 1;
+      }
+      break;
+    }
+    default: {
+      const bin = cfg.ipCommand ? resolveCommandBin(cfg.ipCommand) : "";
+      const trace = getEgressTrace(cfg.proxy);
+      writeInfo(`ipMode   : ${cfg.ipMode}`);
+      writeInfo(`command  : ${cfg.ipCommand || "none"}`);
+      writeInfo(`resolved : ${bin || (cfg.ipCommand ? "not found on PATH" : "n/a")}`);
+      writeInfo(`egress   : ${trace.ip}${trace.country ? " (" + trace.country + ")" : ""}`);
+      break;
+    }
+  }
+}
+
 function cmdProxy(rest) {
   const cfg = getConfig();
   const sub = rest.length >= 1 ? rest[0] : "status";
   switch (sub) {
     case "off":
-      stopBridge();
-      cfg.proxy = "";
-      cfg.ipMode = "manual";
+      clearProxyState(cfg, true);
+      cfg.ipMode = cfg.ipCommand ? "command" : "manual";
       saveConfig(cfg);
-      applyProxy(cfg);
       restartService();
-      writeInfo("egress is direct again");
+      writeInfo(`egress is direct again (ipMode: ${cfg.ipMode})`);
       break;
     case "status":
-      writeInfo(`upstream : ${cfg.proxy ? cfg.proxy : "none (manual)"}`);
+      writeInfo(`upstream : ${cfg.proxy ? cfg.proxy : "none"}`);
+      writeInfo(`ipMode   : ${cfg.ipMode}`);
       writeInfo(`bridge   : 127.0.0.1:${cfg.bridgePort}`);
       writeInfo(`ip       : ${getEgressIp(cfg.proxy)}`);
       break;
@@ -1095,15 +2396,14 @@ function cmdProxy(rest) {
       cfg.ipMode = "proxy";
       if (!applyProxy(cfg)) {
         cfg.proxy = "";
-        cfg.ipMode = "manual";
+        cfg.ipMode = cfg.ipCommand ? "command" : "manual";
         saveConfig(cfg);
-        writeInfo("state left on manual, nothing was restarted");
+        writeInfo(`state left on ${cfg.ipMode}, nothing was restarted`);
         return;
       }
       saveConfig(cfg);
       restartService();
-      const startWait = Date.now();
-      while (Date.now() - startWait < 1000) {}
+      sleepSync(1000);
       writeInfo(`egress ip via proxy: ${getEgressIp(cfg.proxy)}`);
       break;
     }
@@ -1113,7 +2413,7 @@ function cmdProxy(rest) {
 function cmdWarp(rest) {
   const warp = getWarpCli();
   if (!warp) {
-    writeBad("warp-cli not found, install Cloudflare WARP or use: proxy set socks5://host:port");
+    writeBad("warp-cli not found, install Cloudflare WARP or use: ip-cmd set swpm");
     return;
   }
   const cfg = getConfig();
@@ -1121,9 +2421,9 @@ function cmdWarp(rest) {
   switch (sub) {
     case "on":
       try {
-        childProcess.execSync(`"${warp}" mode proxy`, { stdio: "ignore" });
-        childProcess.execSync(`"${warp}" proxy port 40000`, { stdio: "ignore" });
-        childProcess.execSync(`"${warp}" connect`, { stdio: "ignore" });
+        childProcess.execSync(`"${warp}" mode proxy`, { env: getExecEnv(), stdio: "ignore" });
+        childProcess.execSync(`"${warp}" proxy port 40000`, { env: getExecEnv(), stdio: "ignore" });
+        childProcess.execSync(`"${warp}" connect`, { env: getExecEnv(), stdio: "ignore" });
       } catch {}
       cfg.proxy = "socks5://127.0.0.1:40000";
       cfg.ipMode = "warp";
@@ -1134,33 +2434,29 @@ function cmdWarp(rest) {
       break;
     case "off":
       try {
-        childProcess.execSync(`"${warp}" disconnect`, { stdio: "ignore" });
+        childProcess.execSync(`"${warp}" disconnect`, { env: getExecEnv(), stdio: "ignore" });
       } catch {}
-      stopBridge();
-      cfg.proxy = "";
-      cfg.ipMode = "manual";
+      clearProxyState(cfg, true);
+      cfg.ipMode = cfg.ipCommand ? "command" : "manual";
       saveConfig(cfg);
-      applyProxy(cfg);
       restartService();
-      writeOk("warp off, direct egress");
+      writeOk(`warp off, direct egress (ipMode: ${cfg.ipMode})`);
       break;
     case "rotate": {
       writeInfo("reconnecting warp, this can change the egress ip");
       const before = getEgressIp(cfg.proxy);
       try {
-        childProcess.execSync(`"${warp}" disconnect`, { stdio: "ignore" });
+        childProcess.execSync(`"${warp}" disconnect`, { env: getExecEnv(), stdio: "ignore" });
       } catch {}
-      let startWait = Date.now();
-      while (Date.now() - startWait < 2000) {}
+      sleepSync(2000);
       try {
-        childProcess.execSync(`"${warp}" connect`, { stdio: "ignore" });
+        childProcess.execSync(`"${warp}" connect`, { env: getExecEnv(), stdio: "ignore" });
       } catch {}
-      startWait = Date.now();
-      while (Date.now() - startWait < 4000) {}
-      const after = getEgressIp(cfg.proxy);
+      sleepSync(4000);
+      const after = getEgressIp(cfg.proxy, true);
       if (after === before) {
         writeWarn(`ip unchanged: ${after}`);
-        writeInfo("warp does not guarantee a new ip, reconnect again or use a proxy");
+        writeInfo("warp does not guarantee a new ip, reconnect again or use swpm");
       } else {
         writeOk(`new egress ip: ${before} -> ${after}`);
       }
@@ -1168,7 +2464,7 @@ function cmdWarp(rest) {
     }
     default:
       try {
-        const out = childProcess.execSync(`"${warp}" status`, { encoding: "utf8" });
+        const out = childProcess.execSync(`"${warp}" status`, { encoding: "utf8", env: getExecEnv() });
         out.split("\n").filter((l) => l.trim()).forEach((l) => writeInfo(l));
       } catch (e) {
         writeWarn("warp status error: " + e.message);
@@ -1186,19 +2482,23 @@ function cmdRun(rest) {
   let attempt = 1;
   while (attempt <= 3) {
     try {
-      const res = childProcess.spawnSync(oc, rest, { encoding: "utf8", stdio: "pipe" });
+      const res = childProcess.spawnSync(oc, rest, {
+        encoding: "utf8",
+        env: getExecEnv(),
+        stdio: "pipe"
+      });
       const out = (res.stdout || "") + "\n" + (res.stderr || "");
-      if (/Free usage limit reached|used today's free messages/i.test(out)) {
+      if (testLimitOutput(out)) {
         writeWarn(`free limit hit (attempt ${attempt}/3)`);
-        cmdId([]);
         const cfg = getConfig();
-        if (cfg.proxy) {
-          applyProxy(cfg);
-          restartService();
-        }
-        const startWait = Date.now();
-        while (Date.now() - startWait < 2000) {}
-        attempt++;
+        const avoidIp = getEgressIp(cfg.proxy, true);
+        recordEgress(avoidIp, 429, cfg.lastCountry);
+        newIdentity(true);
+        try { identityLib.rotate(); } catch {}
+        removeStuckErrors();
+        rotateEgress(cfg, { avoidIp });
+        sleepSync(2000);
+        attempt += 1;
         continue;
       }
       if (res.stdout) process.stdout.write(res.stdout);
@@ -1235,6 +2535,7 @@ function cmdDoctor() {
   try {
     const info = childProcess.execSync(`"${oc}" api get /api/info`, {
       encoding: "utf8",
+      env: getExecEnv(),
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 5000
     });
@@ -1255,6 +2556,7 @@ function cmdDoctor() {
     try {
       const pluginsRaw = childProcess.execSync(`"${oc}" api get /api/plugin`, {
         encoding: "utf8",
+        env: getExecEnv(),
         stdio: ["ignore", "pipe", "ignore"],
         timeout: 5000
       });
@@ -1296,12 +2598,38 @@ function cmdDoctor() {
   }
 
   const cfg = getConfig();
-  writeInfo(`upstream   : ${cfg.proxy ? cfg.proxy : "none (manual)"}`);
+  writeInfo(`ipMode     : ${cfg.ipMode}`);
+  if (cfg.ipCommand) {
+    const bin = resolveCommandBin(cfg.ipCommand);
+    if (bin) {
+      writeOk(`ipCommand  : ${cfg.ipCommand} (${bin})`);
+    } else {
+      writeWarn(`ipCommand  : ${cfg.ipCommand} not found on PATH`);
+    }
+  }
+  const watcher = getWatcherState();
+  writeInfo(`watcher    : ${watcher.running ? `running (pid ${watcher.pid}, via ${watcher.via})` : "stopped"}`);
+  writeInfo(`autostart  : ${watcher.autostart}`);
+  try {
+    const logMeta = logWatch.latestLog(logWatch.LOG_DIR);
+    writeInfo(`log        : ${logMeta || "not found yet"}`);
+  } catch {}
+  writeInfo(`upstream   : ${cfg.proxy ? cfg.proxy : "none"}`);
   writeInfo(`egress ip  : ${getEgressIp(cfg.proxy)}`);
+}
+
+function cmdVersion() {
+  const info = ocInfo.info();
+  writeStep(`opencode-unlimited ${toolVersion}`);
+  writeInfo(`opencode   : ${info.version ? "v" + info.version : "not detected"}`);
+  writeInfo(`api        : ${info.api ? "v" + info.api : "unknown"}`);
+  writeInfo(`gateway    : ${info.gateway}`);
 }
 
 function cmdUninstall() {
   writeStep("==> uninstalling opencode-unlimited");
+  uninstallLaunchAgent();
+  stopWatcherDaemon();
   stopBridge();
   setPluginEnabled(false);
   try { fs.rmSync(pluginFolder, { recursive: true, force: true }); } catch {}
@@ -1331,13 +2659,24 @@ function cmdUninstall() {
     }
   }
 
-  setServiceEnv("HTTPS_PROXY", "");
-  setServiceEnv("HTTP_PROXY", "");
-  setServiceEnv("ALL_PROXY", "");
+  for (const name of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"]) {
+    setServiceEnv(name, "");
+  }
   writeOk("service proxy cleared");
-  try { fs.unlinkSync(stateFile); } catch {}
-  try { fs.unlinkSync(pidFile); } catch {}
-  try { fs.unlinkSync(logFile); } catch {}
+  for (const f of [
+    stateFile,
+    pidFile,
+    logFile,
+    watchPidFile,
+    watchLogFile,
+    rotateGateFile,
+    ipCacheFile,
+    path.join(configDir, "unlimited-watch.json"),
+    path.join(configDir, "unlimited-egress.json"),
+    path.join(configDir, "unlimited-info.json")
+  ]) {
+    try { fs.unlinkSync(f); } catch {}
+  }
   writeOk("state files removed");
   writeInfo(`repo kept, delete manually if you want: ${rootDir}`);
 }
@@ -1345,66 +2684,110 @@ function cmdUninstall() {
 function cmdHelp() {
   writeStep("opencode-unlimited <command>");
   writeStep("");
-  writeInfo("install              deploy plugin, register PATH, write state");
-  writeInfo("reset [path] [-Db]   rotate a project, clear stuck errors, verify");
-  writeInfo("id [path] [-Db]      rotate the header id, or one project by folder");
-  writeInfo("test [-live]         direct probe (free) or a real app check (costs 1 message)");
-  writeInfo("status               identity, plugin, network, bucket");
-  writeInfo("plugin [action]      shield plugin: install, off, verify, status");
-  writeInfo("on | off             enable or disable the identity plugin");
-  writeInfo("proxy set <url>      route opencode through socks5:// or http://");
-  writeInfo("proxy off            drop the upstream, direct egress");
-  writeInfo("proxy status         show the current upstream");
-  writeInfo("warp on|off|rotate   Cloudflare WARP path (optional)");
-  writeInfo("run <args...>        run opencode, rotate on free-limit");
-  writeInfo("doctor               check node, service, plugin, identity");
-  writeInfo("uninstall            remove plugin, slash commands, state");
+  writeInfo("on [--keep-id] [--keep-route] [--no-probe] [--no-start]  setup and start watcher");
+  writeInfo("off                   stop watcher, remove autostart, disable plugin");
+  writeInfo("install               deploy plugin, slash commands, state");
+  writeInfo("ip-cmd set <cmd>      use a custom IP switch command (default: swpm)");
+  writeInfo("ip-cmd run|off|status run, clear, or inspect the IP switch command");
+  writeInfo("watch [--follow] [--auto] [--all] [--no-probe] [--once]  watch log for limits");
+  writeInfo("hunt [--tries N] [--no-probe]  rotate IP via ip-cmd until usable");
+  writeInfo("reset [path] [-Db] [--dry] [--hunt] [--no-probe]  rotate identity + IP + clear errors");
+  writeInfo("id [path] [-Db]       rotate project and device identity");
+  writeInfo("identity [show|rotate|restore]  manage local virtual device identity");
+  writeInfo("clear [path]          clear stored free-limit errors in opencode.db");
+  writeInfo("verify [--fix]        check/repair opencode.db session consistency");
+  writeInfo("block [check|clear]   inspect daily egress block ledger");
+  writeInfo("usage [--check]       check current egress block and optional live probe");
+  writeInfo("test [-live]          direct probe (free) or live app check (1 message)");
+  writeInfo("status                identity, plugin, network, watcher, bucket");
+  writeInfo("plugin [action]       shield plugin: install, off, verify, status");
+  writeInfo("proxy set <url>|off   route opencode through socks5:// or http://");
+  writeInfo("warp on|off|rotate    Cloudflare WARP path (optional)");
+  writeInfo("run <args...>         run opencode, rotate via ip-cmd on free-limit");
+  writeInfo("doctor                check node, service, plugin, ip-cmd, watcher");
+  writeInfo("version               print tool and detected opencode versions");
+  writeInfo("uninstall             remove watcher, plugin, slash commands, state");
 }
 
-const command = (process.argv[2] || "help").toLowerCase();
-const rest = process.argv.slice(3);
+async function main() {
+  const command = (process.argv[2] || "help").toLowerCase();
+  const rest = process.argv.slice(3);
 
-switch (command) {
-  case "install":
-    cmdInstall();
-    break;
-  case "reset":
-    cmdReset(rest);
-    break;
-  case "id":
-    cmdId(rest);
-    break;
-  case "test":
-    cmdTest(rest);
-    break;
-  case "status":
-    cmdStatus();
-    break;
-  case "plugin":
-    cmdPlugin(rest);
-    break;
-  case "on":
-    cmdOn();
-    break;
-  case "off":
-    cmdOff();
-    break;
-  case "proxy":
-    cmdProxy(rest);
-    break;
-  case "warp":
-    cmdWarp(rest);
-    break;
-  case "run":
-    cmdRun(rest);
-    break;
-  case "doctor":
-    cmdDoctor();
-    break;
-  case "uninstall":
-    cmdUninstall();
-    break;
-  default:
-    cmdHelp();
-    break;
+  switch (command) {
+    case "install":
+      cmdInstall();
+      break;
+    case "on":
+      cmdOn(rest);
+      break;
+    case "off":
+      cmdOff();
+      break;
+    case "ip-cmd":
+    case "cmd":
+      cmdIpCmd(rest);
+      break;
+    case "watch":
+      await cmdWatch(rest);
+      break;
+    case "hunt":
+      cmdHunt(rest);
+      break;
+    case "reset":
+      cmdReset(rest);
+      break;
+    case "id":
+      cmdId(rest);
+      break;
+    case "identity":
+      cmdIdentity(rest);
+      break;
+    case "clear":
+      cmdClear(rest);
+      break;
+    case "verify":
+      cmdVerify(rest);
+      break;
+    case "block":
+      cmdBlock(rest);
+      break;
+    case "usage":
+      cmdUsage(rest);
+      break;
+    case "test":
+      cmdTest(rest);
+      break;
+    case "status":
+      cmdStatus();
+      break;
+    case "plugin":
+      cmdPlugin(rest);
+      break;
+    case "proxy":
+      cmdProxy(rest);
+      break;
+    case "warp":
+      cmdWarp(rest);
+      break;
+    case "run":
+      cmdRun(rest);
+      break;
+    case "doctor":
+      cmdDoctor();
+      break;
+    case "version":
+      cmdVersion();
+      break;
+    case "uninstall":
+      cmdUninstall();
+      break;
+    default:
+      cmdHelp();
+      break;
+  }
 }
+
+main().catch((err) => {
+  writeBad(err && err.message ? err.message : String(err));
+  process.exit(1);
+});

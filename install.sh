@@ -92,10 +92,11 @@ fi
 "$ENTRY" install
 
 printf "\n  \033[36mnext:\033[0m\n"
-info "opencode-unlimited status     identity, plugin, network, bucket"
-info "opencode-unlimited id         rotate the project id"
-info "opencode-unlimited test       probe the bucket on this IP (free)"
-info "opencode-unlimited proxy set socks5://127.0.0.1:1080   optional IP path"
+info "opencode-unlimited on          enable shield, swpm rotation, and auto-watcher"
+info "opencode-unlimited ip-cmd set swpm  use NordVPN swpm command for IP switching"
+info "opencode-unlimited status      identity, plugin, network, watcher, bucket"
+info "opencode-unlimited reset       rotate identity and run swpm manually"
+info "opencode-unlimited test        probe the bucket on this IP (free)"
 printf "\n"
 ok "installed"
 

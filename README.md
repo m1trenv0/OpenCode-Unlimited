@@ -1,6 +1,23 @@
 # OpenCode-Unlimited
 
-## Repository is no longer maintained
+## Fork: `swpm` (NordVPN IP Switch) Instead of Proxy Pools
+
+This fork replaces proxy-pool rotation with running the local `swpm` command (NordVPN IP switcher) whenever an OpenCode free-message limit is hit:
+
+- **Default IP mode**: `ipMode: "command"`, `ipCommand: "swpm"` (no proxy bridge or SOCKS5/HTTP proxy pool required).
+- **Auto-watcher + macOS LaunchAgent**: `opencode-unlimited on` registers `com.opencode.unlimited-watch` under `~/Library/LaunchAgents/` to tail `~/.local/share/opencode/log/opencode.log` and automatically run `swpm`, rotate local project/device IDs, clear stored `provider.free-limit` error rows, and verify the new IP whenever a limit lands.
+- **Manual / CLI usage**:
+  ```bash
+  opencode-unlimited on                     # enable shield, swpm auto-watcher, LaunchAgent autostart
+  opencode-unlimited ip-cmd set swpm        # switch IP via swpm instead of proxies
+  opencode-unlimited reset                  # rotate identity, clear stuck errors, run swpm
+  opencode-unlimited watch --follow --auto  # run watcher in foreground
+  opencode-unlimited off                    # stop watcher, unload LaunchAgent, disable plugin
+  ```
+
+---
+
+## Upstream Notes
 # Use [LarpCode](https://github.com/Tazmyan/LarpCode) instead
 
 Fixes OpenCode's daily free-message limit from the command line: shows the real meter, watches the log for the exact moment a limit lands, clears the stale limit banner, rotates a local device id, and moves you onto a fresh network exit when you ask it to. Works natively on macOS, Linux, and Windows 10/11.

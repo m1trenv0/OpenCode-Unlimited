@@ -97,7 +97,8 @@ function Get-Config {
         proxyIndex   = 0
         proxyListUrl = ""
         bridgePort   = $script:DefaultBridgePort
-        ipMode       = "manual"
+        ipMode       = "command"
+        ipCommand    = "swpm"
         rotateDb     = $false
         autoMode     = $false
         autoStart    = $false
@@ -874,7 +875,60 @@ function Step-Egress($cfg, [string]$Url, [string]$AvoidIp, [string]$Country, [st
     return $trace
 }
 
+function Invoke-IpCommand($cfg) {
+    $cmd = [string]$cfg.ipCommand
+    if (-not $cmd -or -not $cmd.Trim()) {
+        Write-Bad "no ip command configured; run: opencode-unlimited ip-cmd set swpm"
+        return $null
+    }
+    $cmd = $cmd.Trim()
+    if ($cfg.proxy) {
+        Stop-Bridge
+        $cfg.proxy = ""
+        Save-Config $cfg
+        Set-ProxyEnv ""
+    }
+    Write-Info ("running ip command: " + $cmd)
+    $isWin = ($env:OS -eq "Windows_NT")
+    $out = ""
+    $code = 1
+    try {
+        if ($isWin) {
+            $out = (& cmd.exe /c $cmd 2>&1 | Out-String)
+        } else {
+            $out = (& /bin/sh -c $cmd 2>&1 | Out-String)
+        }
+        $code = $LASTEXITCODE
+    } catch {
+        Write-Warn2 ("ip command failed: " + $_.Exception.Message)
+        return $null
+    }
+    foreach ($line in ($out -split "`r?`n")) {
+        $t = $line.Trim()
+        if ($t) { Write-Info $t }
+    }
+    if ($code -ne 0) {
+        Write-Warn2 ("ip command exited with code " + $code)
+        return $null
+    }
+    Start-Sleep -Seconds 1
+    return Get-EgressTrace "" -Force
+}
+
 function Invoke-EgressRotation($cfg, [string]$AvoidIp, [string]$Country, [string]$Prefix, [switch]$Dry, [switch]$NoRestart, [int]$Tries = 8) {
+    if ($cfg.ipMode -eq "command" -and $cfg.ipCommand) {
+        if ($Dry) { Write-Info ("would run ip command: " + $cfg.ipCommand); return $null }
+        $trace = Invoke-IpCommand $cfg
+        if (-not (Test-RouteOk $trace "command")) { Write-Warn2 "ip command did not produce a valid egress"; return $null }
+        if ($AvoidIp -and (Test-SameBlock $trace.Ip $AvoidIp)) { Write-Warn2 ("same egress block: " + $trace.Ip); return $null }
+        if (-not (Test-RouteFilter $trace $Country $Prefix)) { Write-Warn2 ("filtered out: " + $trace.Ip + " " + $trace.Country); return $null }
+        if (-not $NoRestart) {
+            Restart-Service
+            Start-Sleep -Milliseconds 600
+        }
+        Write-Ok ("egress switched -> " + $trace.Ip + " " + $trace.Country)
+        return $trace
+    }
     if (@(Get-ProxyPool $cfg).Count -eq 0) { Update-ProxyList $cfg | Out-Null }
     $pool = @(Get-RankedProxyPool $cfg)
     if (-not $pool.Count) {
@@ -1312,6 +1366,8 @@ function Cmd-Watch {
     $follow = $Rest -contains "-Follow" -or $Rest -contains "--follow" -or $Rest -contains "-f"
     $auto = $Rest -contains "-Auto" -or $Rest -contains "--auto"
     $all = $Rest -contains "-All" -or $Rest -contains "--all"
+    $once = $Rest -contains "-Once" -or $Rest -contains "--once"
+    $noProbe = $Rest -contains "-NoProbe" -or $Rest -contains "--no-probe"
     $helper = Join-Path $script:Root "lib\log-watch.js"
     if (-not (Test-Path $helper)) { Write-Bad ("missing helper: " + $helper); return }
     Write-Step "==> free limit watcher"
@@ -1356,14 +1412,17 @@ function Cmd-Watch {
                     continue
                 }
                 $cfg = Get-Config
-                $trace = Invoke-Hunt $cfg 4 8 "" ""
+                $trace = Invoke-Hunt $cfg 4 8 "" "" -NoProbe:$noProbe
+                Invoke-NodeScript "require(process.argv[1]).advanceToEnd(process.argv[2]);" @($helper, $scan.file) | Out-Null
                 if ($trace) {
                     Write-Ok ("route live: " + $trace.Ip + " " + $trace.Country)
                     Write-Info "send the prompt again, the new block is in place"
                     $handled = $true
-                    if ($follow) { return }
+                    if ($once -or -not $follow) { return }
+                    break
                 } else {
                     Write-Warn2 "no usable route yet, still watching"
+                    break
                 }
             } else {
                 Write-Warn2 ("rate limit at " + $when + "   " + $label + $reasonText + "  run=" + $event.run)
@@ -1964,6 +2023,7 @@ function Cmd-Status {
     if ($trace.Warp) { $ipText = $ipText + "  warp=" + $trace.Warp }
     Write-Info ("egress ip  : " + $ipText)
     Write-Info ("ipMode     : " + $cfg.ipMode)
+    if ($cfg.ipCommand) { Write-Info ("ipCommand  : " + $cfg.ipCommand) }
     Write-Info ("upstream   : " + $(if ($cfg.proxy) { $cfg.proxy } else { "none (manual)" }))
     if ($cfg.proxyListUrl) { Write-Info ("list url   : " + $cfg.proxyListUrl) }
     $bridgePid = Get-BridgePid
@@ -2124,46 +2184,68 @@ function Invoke-AutoSetup($cfg, [switch]$KeepId, [switch]$NoReid, [switch]$NoPro
     Write-Ok ("free model: " + $model)
 
     Write-Step ""
-    Write-Step ("[4/" + $total + "] proxy pool")
-    $pool = @(Get-ProxyPool $cfg)
-    if ($pool.Count -eq 0) {
-        Write-Info "pool is empty, pulling a public list"
-        Update-ProxyList $cfg | Out-Null
-        $pool = @(Get-ProxyPool $cfg)
-    }
-    if ($pool.Count -gt 0) {
-        $report = Get-ProxyHealthReport $cfg
-        $tail = ""
-        if ($report) { $tail = ", " + $report.usable + " usable, " + $report.held + " parked" }
-        Write-Ok ([string]$pool.Count + " candidates" + $tail)
-    } else {
-        Write-Warn2 "no proxy list came back, the machine keeps its own route"
-    }
-
-    Write-Step ""
-    Write-Step ("[5/" + $total + "] egress route")
-    if ($KeepRoute) {
-        $trace = Get-EgressTrace $cfg.proxy -Force
-        if ($trace.Ip) { Write-Info ("left alone, egress " + $trace.Ip + " " + $trace.Country) }
-        else { Write-Warn2 "route unknown" }
-    } elseif ($pool.Count -eq 0) {
-        Write-Info "no pool to rotate through, nothing to change"
-    } else {
-        $tries = [int]$cfg.autoTries
-        $minutes = [int]$cfg.autoMinutes
-        if ($tries -le 0) { $tries = 12 }
-        if ($minutes -le 0) { $minutes = 8 }
-        Write-Info ("hunting: " + $tries + " tries, " + $minutes + " minute cap" + $(if ($NoProbe) { ", probe off" } else { ", each route probed" }))
-        $trace = Invoke-Hunt $cfg $tries $minutes "" "" -NoProbe:$NoProbe
-        if ($trace) {
-            Write-Ok ("route live: " + $trace.Ip + " " + $trace.Country + "  [" + $trace.Ms + " ms]")
+    Write-Step ("[4/" + $total + "] egress mode")
+    if ($cfg.ipMode -eq "command" -and $cfg.ipCommand) {
+        Write-Ok ("ip command : " + $cfg.ipCommand)
+        Write-Step ""
+        Write-Step ("[5/" + $total + "] egress route")
+        if ($KeepRoute) {
+            $trace = Get-EgressTrace $cfg.proxy -Force
+            if ($trace.Ip) { Write-Info ("left alone, egress " + $trace.Ip + " " + $trace.Country) }
+            else { Write-Warn2 "route unknown" }
         } else {
-            Write-Warn2 "nothing in the pool worked, rolling back to direct"
-            $cfg.proxy = ""
-            $cfg.ipMode = "manual"
-            Save-Config $cfg
-            Apply-Proxy $cfg | Out-Null
-            Restart-Service
+            $tries = [int]$cfg.autoTries
+            $minutes = [int]$cfg.autoMinutes
+            if ($tries -le 0) { $tries = 4 }
+            if ($minutes -le 0) { $minutes = 8 }
+            $trace = Invoke-Hunt $cfg $tries $minutes "" "" -NoProbe:$NoProbe
+            if ($trace) {
+                Write-Ok ("route live: " + $trace.Ip + " " + $trace.Country + "  [" + $trace.Ms + " ms]")
+            } else {
+                Write-Warn2 "ip command rotation did not confirm, keeping command mode"
+            }
+        }
+    } else {
+        $pool = @(Get-ProxyPool $cfg)
+        if ($pool.Count -eq 0) {
+            Write-Info "pool is empty, pulling a public list"
+            Update-ProxyList $cfg | Out-Null
+            $pool = @(Get-ProxyPool $cfg)
+        }
+        if ($pool.Count -gt 0) {
+            $report = Get-ProxyHealthReport $cfg
+            $tail = ""
+            if ($report) { $tail = ", " + $report.usable + " usable, " + $report.held + " parked" }
+            Write-Ok ([string]$pool.Count + " candidates" + $tail)
+        } else {
+            Write-Warn2 "no proxy list came back, the machine keeps its own route"
+        }
+
+        Write-Step ""
+        Write-Step ("[5/" + $total + "] egress route")
+        if ($KeepRoute) {
+            $trace = Get-EgressTrace $cfg.proxy -Force
+            if ($trace.Ip) { Write-Info ("left alone, egress " + $trace.Ip + " " + $trace.Country) }
+            else { Write-Warn2 "route unknown" }
+        } elseif ($pool.Count -eq 0) {
+            Write-Info "no pool to rotate through, nothing to change"
+        } else {
+            $tries = [int]$cfg.autoTries
+            $minutes = [int]$cfg.autoMinutes
+            if ($tries -le 0) { $tries = 12 }
+            if ($minutes -le 0) { $minutes = 8 }
+            Write-Info ("hunting: " + $tries + " tries, " + $minutes + " minute cap" + $(if ($NoProbe) { ", probe off" } else { ", each route probed" }))
+            $trace = Invoke-Hunt $cfg $tries $minutes "" "" -NoProbe:$NoProbe
+            if ($trace) {
+                Write-Ok ("route live: " + $trace.Ip + " " + $trace.Country + "  [" + $trace.Ms + " ms]")
+            } else {
+                Write-Warn2 "nothing in the pool worked, rolling back to direct"
+                $cfg.proxy = ""
+                $cfg.ipMode = "manual"
+                Save-Config $cfg
+                Apply-Proxy $cfg | Out-Null
+                Restart-Service
+            }
         }
     }
 
@@ -2546,7 +2628,12 @@ function Cmd-Run {
             $idHelper = Join-Path $script:Root "lib\identity.js"
             if (Test-Path $idHelper) { Invoke-NodeHelper $idHelper @("rotate") | Out-Null }
             $cfg = Get-Config
-            if ($cfg.proxy) { Apply-Proxy $cfg; Restart-Service }
+            if ($cfg.ipMode -eq "command" -and $cfg.ipCommand) {
+                Invoke-EgressRotation $cfg "" "" "" | Out-Null
+            } elseif ($cfg.proxy) {
+                Apply-Proxy $cfg
+                Restart-Service
+            }
             Start-Sleep -Seconds 2
             $attempt++
             continue
@@ -2676,6 +2763,46 @@ function Cmd-Version {
     Write-Info ("gateway    : " + $info.gateway)
 }
 
+function Cmd-IpCmd {
+    $cfg = Get-Config
+    $sub = if ($Rest.Count -ge 1) { $Rest[0].ToLowerInvariant() } else { "status" }
+    switch ($sub) {
+        "set" {
+            $cmd = (@($Rest | Select-Object -Skip 1) -join " ").Trim()
+            if (-not $cmd) { Write-Bad "usage: opencode-unlimited ip-cmd set <command>"; return }
+            Stop-Bridge
+            $cfg.proxy = ""
+            $cfg.ipMode = "command"
+            $cfg.ipCommand = $cmd
+            Save-Config $cfg
+            Set-ProxyEnv ""
+            Write-Ok ("ip command set: " + $cmd)
+        }
+        "off" {
+            $cfg.ipMode = "manual"
+            $cfg.ipCommand = ""
+            Save-Config $cfg
+            Write-Ok "ip command cleared, ipMode set to manual"
+        }
+        "run" {
+            $trace = Invoke-IpCommand $cfg
+            if ($trace -and $trace.Ip) { Write-Ok ("egress ip: " + $trace.Ip + " " + $trace.Country) }
+            else { Write-Bad "ip command failed" }
+        }
+        "test" {
+            $trace = Invoke-IpCommand $cfg
+            if ($trace -and $trace.Ip) { Write-Ok ("egress ip: " + $trace.Ip + " " + $trace.Country) }
+            else { Write-Bad "ip command failed" }
+        }
+        default {
+            $trace = Get-EgressTrace $cfg.proxy
+            Write-Info ("ipMode  : " + $cfg.ipMode)
+            Write-Info ("command : " + $(if ($cfg.ipCommand) { $cfg.ipCommand } else { "none" }))
+            Write-Info ("egress  : " + $(if ($trace.Ip) { $trace.Ip } else { "unknown" }))
+        }
+    }
+}
+
 function Cmd-Help {
     Write-Step "opencode-unlimited <command>"
     Write-Step ""
@@ -2704,8 +2831,10 @@ function Cmd-Help {
     Write-Info "status               runtime, identity, network, bucket"
     Write-Info "doctor               check node, service, schema, identity"
     Write-Info "version              tool version plus the detected opencode version"
-    Write-Info "on | off             full auto: identity, pool, route, watcher, autostart"
+    Write-Info "on | off             full auto: identity, ip-cmd/pool, route, watcher, autostart"
     Write-Info "on -KeepId -NoProbe  keep the identity, skip the probe message"
+    Write-Info "ip-cmd set <cmd>     set custom IP rotation command (default: swpm)"
+    Write-Info "ip-cmd run|off|status run, disable, or inspect IP rotation command"
     Write-Info "proxy set <url>      route opencode through socks5:// or http://"
     Write-Info "proxy off            drop the upstream, direct egress"
     Write-Info "proxy status         show the current upstream and the pool"
@@ -2743,6 +2872,8 @@ switch ($Command.ToLowerInvariant()) {
     "--version" { Cmd-Version }
     "on" { Cmd-On }
     "off" { Cmd-Off }
+    "ip-cmd" { Cmd-IpCmd }
+    "cmd" { Cmd-IpCmd }
     "proxy" { Cmd-Proxy }
     "plugin" { Cmd-Plugin }
     "warp" { Cmd-Warp }
