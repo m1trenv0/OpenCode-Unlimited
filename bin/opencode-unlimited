@@ -61,9 +61,11 @@ const bundledPlugin = path.join(rootDir, "plugins", "unlimited-shield.js");
 
 const dbTools = require(path.join(rootDir, "lib", "db-tools.js"));
 const egressLib = require(path.join(rootDir, "lib", "egress.js"));
+const ipDb = require(path.join(rootDir, "lib", "ip-db.js"));
 const identityLib = require(path.join(rootDir, "lib", "identity.js"));
 const logWatch = require(path.join(rootDir, "lib", "log-watch.js"));
 const ocInfo = require(path.join(rootDir, "lib", "oc-info.js"));
+const swpmLib = require(path.join(rootDir, "lib", "swpm.js"));
 
 function writeStep(text) {
   console.log(text);
@@ -217,6 +219,11 @@ function getConfig() {
     bridgePort: defaultBridgePort,
     ipMode: "command",
     ipCommand: defaultIpCommand,
+    allowedCountries: ["BE", "NL", "DE", "DK"],
+    priorityCountry: "BE",
+    duplicateSwitchThreshold: 3,
+    countryCooldownMinutes: 45,
+    rotateGateLimit: 15,
     rotateDb: false,
     autoMode: false,
     autoStart: false,
@@ -795,7 +802,8 @@ function installSlashCommand() {
     "opencode-unlimited:usage": { args: "usage", desc: "meter state for today and egress check" },
     "opencode-unlimited:block": { args: "block", desc: "egress blocks seen today and which are spent" },
     "opencode-unlimited:clear": { args: "clear", desc: "clear stored free-limit errors without deleting messages" },
-    "opencode-unlimited:hunt": { args: "hunt", desc: "rotate IP via swpm until an open route is found" }
+    "opencode-unlimited:hunt": { args: "hunt", desc: "rotate IP via swpm until an open route is found" },
+    "opencode-unlimited:ip-db": { args: "ip-db", desc: "check daily SQLite IP database and allowed countries" }
   };
   const argNames = ["opencode-unlimited:reset", "opencode-unlimited:id", "opencode-unlimited:clear"];
 
@@ -1151,7 +1159,7 @@ function runIpCommand(cfg) {
   const execOpts = {
     encoding: "utf8",
     env: getExecEnv(),
-    timeout: 90000
+    timeout: 150000
   };
   let res;
   try {
@@ -1226,6 +1234,10 @@ function rotateEgress(cfg, options = {}) {
       writeWarn(`same egress block after ip command: ${traceAfter.ip}`);
       return null;
     }
+    if (Array.isArray(cfg.allowedCountries) && cfg.allowedCountries.length && traceAfter.country && !cfg.allowedCountries.includes(traceAfter.country)) {
+      writeWarn(`disallowed egress country after ip command: ${traceAfter.country} (allowed: ${cfg.allowedCountries.join(", ")})`);
+      return null;
+    }
     if (!noRestart) {
       restartService();
       sleepSync(1000);
@@ -1285,7 +1297,8 @@ function rotateEgress(cfg, options = {}) {
   return null;
 }
 
-function testRotateGate() {
+function testRotateGate(cfg) {
+  const limit = Math.max(1, Number((cfg && cfg.rotateGateLimit) || 15));
   const now = Math.floor(Date.now() / 1000);
   const state = getJson(rotateGateFile);
   const keep = [];
@@ -1295,7 +1308,7 @@ function testRotateGate() {
       if (s > 0 && (now - s) < 1800) keep.push(s);
     }
   }
-  if (keep.length >= 5) return false;
+  if (keep.length >= limit) return false;
   keep.push(now);
   writeTextFile(rotateGateFile, JSON.stringify({ stamps: keep }, null, 2) + "\n");
   return true;
@@ -1746,6 +1759,82 @@ function cmdBlock(rest) {
   writeInfo(`reset at 00:00 UTC, in ${mins} minutes`);
 }
 
+function cmdIpDb(rest) {
+  const cfg = getConfig();
+  const sub = String(rest[0] || "status").toLowerCase();
+  const allowed = Array.isArray(cfg.allowedCountries) && cfg.allowedCountries.length
+    ? cfg.allowedCountries
+    : ["BE", "NL", "DE", "DK"];
+
+  if (sub === "clear" || sub === "reset") {
+    egressLib.clear();
+    writeOk("daily IP database cleared");
+    return;
+  }
+
+  if (sub === "check") {
+    const ip = rest[1] ? ipDb.cleanAddress(rest[1]) : getEgressIp(cfg.proxy, true);
+    if (!ip || ip === "unavailable" || !ipDb.blockKey(ip)) {
+      writeBad("could not determine a valid IP to check");
+      process.exitCode = 2;
+      return;
+    }
+    const res = ipDb.checkIp(ip);
+    const label = res.spent ? "SPENT (429)" : (res.usedToday ? `USED TODAY (${res.status})` : (res.status === "disallowed" ? "DISALLOWED" : "FRESH"));
+    writeStep(`==> ${ip} [${res.block}]`);
+    writeInfo(`status  : ${label}`);
+    writeInfo(`country : ${res.country || "?"}`);
+    if (res.serverHostname) writeInfo(`server  : ${res.serverHostname}`);
+    writeInfo(`seen    : ${res.seenCount}  open=${res.openCount}  refused=${res.refusedCount}`);
+    writeInfo(`reset   : ${res.resetAt} (${Math.floor(res.secondsToReset / 60)}m)`);
+    if (res.usedToday) process.exitCode = 1;
+    return;
+  }
+
+  if (sub === "list") {
+    const rows = ipDb.listToday();
+    writeStep(`==> daily IP database entries today (${rows.length})`);
+    for (const row of rows) {
+      const srv = row.server_hostname ? `  srv=${row.server_hostname}` : "";
+      writeInfo(`${String(row.block).padEnd(20)} ${String(row.status).padEnd(10)} ${String(row.country || "?").padEnd(4)} seen=${row.seen_count} ok=${row.open_count} 429=${row.refused_count}${srv}`);
+    }
+    return;
+  }
+
+  if (sub === "countries") {
+    const tokens = rest.slice(1);
+    if (!tokens.length) {
+      writeInfo(`allowed  : ${allowed.join(", ")}`);
+      writeInfo(`priority : ${cfg.priorityCountry || allowed[0]}`);
+      return;
+    }
+    const next = swpmLib.normalizeCountryList(tokens);
+    if (!next.length) {
+      writeBad("no valid countries specified; supported: BE, NL, DE, DK");
+      process.exitCode = 1;
+      return;
+    }
+    cfg.allowedCountries = next;
+    cfg.priorityCountry = next[0];
+    saveConfig(cfg);
+    writeOk(`allowed countries updated: ${next.join(", ")} (priority: ${cfg.priorityCountry})`);
+    return;
+  }
+
+  const stats = ipDb.getStats(allowed);
+  const order = ipDb.pickCountryOrder(allowed, cfg.priorityCountry || allowed[0]);
+  writeStep(`==> daily IP database (${stats.day} UTC)`);
+  writeInfo(`db file  : ${stats.dbFile}`);
+  writeInfo(`allowed  : ${allowed.join(", ")} (priority: ${cfg.priorityCountry || allowed[0]})`);
+  writeInfo(`next     : ${order.join(" -> ")}`);
+  writeInfo(`ips      : total=${stats.totalIps}  used=${stats.usedIps}  spent=${stats.spentIps}  disallowed=${stats.disallowedIps}`);
+  writeInfo(`reset in : ${Math.floor(stats.secondsToReset / 60)} minutes (${stats.resetAt})`);
+  for (const c of stats.countries) {
+    const cd = c.cooldownRemainingSec > 0 ? `  cooldown=${Math.ceil(c.cooldownRemainingSec / 60)}m` : "";
+    writeInfo(`  ${c.country}: used=${c.used} spent=${c.spent} servers_tried=${c.serversTried} dup_streak=${c.duplicateStreak} fail_streak=${c.failStreak}${cd}`);
+  }
+}
+
 function cmdUsage(rest) {
   const cfg = getConfig();
   const deep = hasFlag(rest, "-check", "--check", "-live", "--live");
@@ -1994,11 +2083,12 @@ async function cmdWatch(rest) {
           const reason = ev.reason ? ` [${ev.reason}]` : "";
           writeBad(`limit at ${when}  ${label}${reason}${rotateEvents.length > 1 ? ` (+${rotateEvents.length - 1} burst)` : ""}`);
 
-          if (!testRotateGate()) {
-            writeWarn("rotation gate: 5 moves per 30 minutes, holding");
+          const cfg = getConfig();
+          if (!testRotateGate(cfg)) {
+            const gateLimit = Math.max(1, Number(cfg.rotateGateLimit || 15));
+            writeWarn(`rotation gate: ${gateLimit} moves per 30 minutes, holding`);
             logWatch.advanceToEnd(scan.file);
           } else {
-            const cfg = getConfig();
             const curTrace = getEgressTrace(cfg.proxy, true);
             if (curTrace.ip && curTrace.ip !== "unavailable") {
               recordEgress(curTrace.ip, 429, curTrace.country);
@@ -2114,6 +2204,12 @@ function cmdStatus() {
   writeInfo(`ipMode     : ${cfg.ipMode}`);
   const resolvedBin = cfg.ipCommand ? resolveCommandBin(cfg.ipCommand) : "";
   writeInfo(`ipCommand  : ${cfg.ipCommand ? cfg.ipCommand + (resolvedBin ? ` (${resolvedBin})` : " (not found on PATH)") : "none"}`);
+  const allowed = Array.isArray(cfg.allowedCountries) && cfg.allowedCountries.length ? cfg.allowedCountries : ["BE", "NL", "DE", "DK"];
+  writeInfo(`allowed    : ${allowed.join(", ")} (priority: ${cfg.priorityCountry || allowed[0]})`);
+  try {
+    const stats = ipDb.getStats(allowed);
+    writeInfo(`ip db      : ${stats.day} total=${stats.totalIps} used=${stats.usedIps} spent=${stats.spentIps} (${stats.dbFile})`);
+  } catch {}
   writeInfo(`upstream   : ${cfg.proxy ? cfg.proxy : "none"}`);
   const bridgePid = getBridgePid();
   if (bridgePid > 0 && isProcessRunning(bridgePid)) {
@@ -2599,6 +2695,12 @@ function cmdDoctor() {
 
   const cfg = getConfig();
   writeInfo(`ipMode     : ${cfg.ipMode}`);
+  const allowed = Array.isArray(cfg.allowedCountries) && cfg.allowedCountries.length ? cfg.allowedCountries : ["BE", "NL", "DE", "DK"];
+  writeInfo(`allowed    : ${allowed.join(", ")} (priority: ${cfg.priorityCountry || allowed[0]})`);
+  try {
+    const stats = ipDb.getStats(allowed);
+    writeInfo(`ip db      : ${stats.day} total=${stats.totalIps} used=${stats.usedIps} spent=${stats.spentIps}`);
+  } catch {}
   if (cfg.ipCommand) {
     const bin = resolveCommandBin(cfg.ipCommand);
     if (bin) {
@@ -2673,7 +2775,11 @@ function cmdUninstall() {
     ipCacheFile,
     path.join(configDir, "unlimited-watch.json"),
     path.join(configDir, "unlimited-egress.json"),
-    path.join(configDir, "unlimited-info.json")
+    path.join(configDir, "unlimited-info.json"),
+    path.join(configDir, "unlimited-ip.db"),
+    path.join(configDir, "unlimited-ip.db-wal"),
+    path.join(configDir, "unlimited-ip.db-shm"),
+    path.join(configDir, "unlimited-nordvpn-servers.json")
   ]) {
     try { fs.unlinkSync(f); } catch {}
   }
@@ -2689,6 +2795,7 @@ function cmdHelp() {
   writeInfo("install               deploy plugin, slash commands, state");
   writeInfo("ip-cmd set <cmd>      use a custom IP switch command (default: swpm)");
   writeInfo("ip-cmd run|off|status run, clear, or inspect the IP switch command");
+  writeInfo("ip-db [status|check|list|clear|countries ...]  daily SQLite IP DB & countries");
   writeInfo("watch [--follow] [--auto] [--all] [--no-probe] [--once]  watch log for limits");
   writeInfo("hunt [--tries N] [--no-probe]  rotate IP via ip-cmd until usable");
   writeInfo("reset [path] [-Db] [--dry] [--hunt] [--no-probe]  rotate identity + IP + clear errors");
@@ -2726,6 +2833,11 @@ async function main() {
     case "ip-cmd":
     case "cmd":
       cmdIpCmd(rest);
+      break;
+    case "ip-db":
+    case "ipdb":
+    case "countries":
+      cmdIpDb(rest);
       break;
     case "watch":
       await cmdWatch(rest);

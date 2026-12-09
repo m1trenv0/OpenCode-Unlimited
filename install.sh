@@ -4,6 +4,7 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="$SCRIPT_DIR/bin"
 ENTRY="$BIN_DIR/opencode-unlimited"
+SWPM_BIN="$BIN_DIR/swpm"
 PLUGIN_SRC="$SCRIPT_DIR/plugins/unlimited-shield.js"
 BRIDGE_SRC="$SCRIPT_DIR/lib/proxy-bridge.js"
 
@@ -20,7 +21,7 @@ info() { printf "      \033[90m%s\033[0m\n" "$1"; }
 printf "==> opencode-unlimited install (macOS/Linux)\n"
 
 # Verify build artifacts
-for file in "$ENTRY" "$PLUGIN_SRC" "$BRIDGE_SRC"; do
+for file in "$ENTRY" "$SWPM_BIN" "$PLUGIN_SRC" "$BRIDGE_SRC"; do
   if [ ! -f "$file" ]; then
     bad "missing build artifact: $file"
   fi
@@ -28,7 +29,7 @@ done
 ok "build artifacts present"
 
 # Make CLI executable
-chmod +x "$ENTRY"
+chmod +x "$ENTRY" "$SWPM_BIN"
 ok "cli executable set"
 
 # Check node
@@ -79,13 +80,14 @@ if [ "$NO_PATH" -eq 0 ]; then
           info "already configured in $PROFILE"
         fi
       fi
-
-      # Also symlink to ~/.local/bin if directory exists
-      if [ -d "$USER_HOME/.local/bin" ]; then
-        ln -sf "$ENTRY" "$USER_HOME/.local/bin/opencode-unlimited" 2>/dev/null && ok "symlinked to $USER_HOME/.local/bin/opencode-unlimited" || true
-      fi
       ;;
   esac
+
+  # Also symlink to ~/.local/bin if directory exists
+  if [ -d "$USER_HOME/.local/bin" ]; then
+    ln -sf "$ENTRY" "$USER_HOME/.local/bin/opencode-unlimited" 2>/dev/null && ok "symlinked to $USER_HOME/.local/bin/opencode-unlimited" || true
+    ln -sf "$SWPM_BIN" "$USER_HOME/.local/bin/swpm" 2>/dev/null && ok "symlinked to $USER_HOME/.local/bin/swpm" || true
+  fi
 fi
 
 # Run setup through CLI

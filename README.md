@@ -1,16 +1,21 @@
 # OpenCode-Unlimited
 
-## Fork: `swpm` (NordVPN IP Switch) Instead of Proxy Pools
+## Fork: `swpm` (NordVPN IP Switch) + Daily IP DB Instead of Proxy Pools
 
-This fork replaces proxy-pool rotation with running the local `swpm` command (NordVPN IP switcher) whenever an OpenCode free-message limit is hit:
+This fork replaces proxy-pool rotation with a smart local `swpm` command (NordVPN IP switcher) backed by a daily-resetting SQLite IP database whenever an OpenCode free-message limit is hit:
 
 - **Default IP mode**: `ipMode: "command"`, `ipCommand: "swpm"` (no proxy bridge or SOCKS5/HTTP proxy pool required).
+- **Daily SQLite IP database (`~/.config/opencode/unlimited-ip.db`)**: tracks every IP block and NordVPN server used today (UTC day, automatically resetting at `00:00 UTC` when OpenCode limits reset) so `swpm` rejects already-used IPs and avoids retrying the same servers.
+- **Allowed countries & Belgium priority**: restricted to **Belgium (`BE`, priority)**, **Netherlands (`NL`)**, **Germany (`DE`)**, and **Denmark (`DK`)**. If Belgium repeatedly yields already-used IPs or exhausts untried servers, `swpm` puts Belgium on temporary cooldown and automatically switches through `NL -> DE -> DK`.
 - **Auto-watcher + macOS LaunchAgent**: `opencode-unlimited on` registers `com.opencode.unlimited-watch` under `~/Library/LaunchAgents/` to tail `~/.local/share/opencode/log/opencode.log` and automatically run `swpm`, rotate local project/device IDs, clear stored `provider.free-limit` error rows, and verify the new IP whenever a limit lands.
 - **Manual / CLI usage**:
   ```bash
   opencode-unlimited on                     # enable shield, swpm auto-watcher, LaunchAgent autostart
   opencode-unlimited ip-cmd set swpm        # switch IP via swpm instead of proxies
+  opencode-unlimited ip-db                  # inspect today's IP database & allowed countries
   opencode-unlimited reset                  # rotate identity, clear stuck errors, run swpm
+  swpm [be|nl|de|dk]                        # smart switch (BE priority, auto-fallback)
+  swpm status | swpm check | swpm db        # inspect current IP, DB check, or daily ledger
   opencode-unlimited watch --follow --auto  # run watcher in foreground
   opencode-unlimited off                    # stop watcher, unload LaunchAgent, disable plugin
   ```
