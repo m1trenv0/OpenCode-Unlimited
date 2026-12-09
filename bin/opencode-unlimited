@@ -1495,7 +1495,11 @@ function startWatcherDaemon(noProbe = false) {
 
 function installLaunchAgent(noProbe = false) {
   if (process.platform !== "darwin") return false;
+  const oldDaemonPid = getWatcherPid();
+  const hadDaemon = oldDaemonPid > 0 && isProcessRunning(oldDaemonPid);
   stopWatcherDaemon();
+  if (hadDaemon) sleepSync(250);
+
   const uid = getUserUid();
   const env = getExecEnv();
   const progArgs = [resolveStableNode(), scriptFile, "watch", "--follow", "--auto"];
@@ -1545,20 +1549,39 @@ function installLaunchAgent(noProbe = false) {
   }
   writeTextFile(launchAgentPlist, plist);
 
-  childProcess.spawnSync("launchctl", ["bootout", `gui/${uid}/${launchAgentLabel}`], {
+  const serviceTarget = `gui/${uid}/${launchAgentLabel}`;
+  const bootout = childProcess.spawnSync("launchctl", ["bootout", serviceTarget], {
     encoding: "utf8",
     env,
     timeout: 8000
   });
+  if (bootout.status === 0 || getLaunchAgentPid() > 0) {
+    for (let i = 0; i < 12; i += 1) {
+      const check = childProcess.spawnSync("launchctl", ["print", serviceTarget], {
+        encoding: "utf8",
+        env,
+        timeout: 5000
+      });
+      if (check.status !== 0) break;
+      sleepSync(250);
+    }
+  }
 
-  const boot = childProcess.spawnSync("launchctl", ["bootstrap", `gui/${uid}`, launchAgentPlist], {
-    encoding: "utf8",
-    env,
-    timeout: 10000
-  });
+  let boot = null;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    boot = childProcess.spawnSync("launchctl", ["bootstrap", `gui/${uid}`, launchAgentPlist], {
+      encoding: "utf8",
+      env,
+      timeout: 10000
+    });
+    if (!boot.error && boot.status === 0) break;
+    if (attempt < 3) sleepSync(500);
+  }
 
-  if (boot.error || boot.status !== 0) {
-    const detail = boot.error ? boot.error.message : (boot.stderr || boot.stdout || `exit ${boot.status}`).trim();
+  if (!boot || boot.error || boot.status !== 0) {
+    const detail = boot && boot.error
+      ? boot.error.message
+      : ((boot && (boot.stderr || boot.stdout)) || `exit ${boot ? boot.status : 1}`).trim();
     writeWarn(`launchctl bootstrap failed: ${detail}`);
     return false;
   }
